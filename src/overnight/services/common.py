@@ -1,6 +1,7 @@
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Protocol
 
+from overnight.domain.contracts import OperationFailed
 from overnight.domain.models import Actor
 from overnight.services.state import distinct
 
@@ -13,11 +14,11 @@ def find_row[T](rows: Iterable[T], predicate: Callable[[T], bool], label: str) -
     for row in rows:
         if predicate(row):
             return row
-    raise ValueError(f"Unknown {label}")
+    raise OperationFailed(f"Unknown {label}")
 
 
-def next_id(prefix: str, rows: Iterable[Identified]) -> str:
-    taken = {row.id for row in rows}
+def next_id(prefix: str, rows: Iterable[Identified], reserved: Collection[str] = ()) -> str:
+    taken = {row.id for row in rows} | set(reserved)
     number = 1
     while f"{prefix}-{number}" in taken:
         number += 1
@@ -27,4 +28,4 @@ def next_id(prefix: str, rows: Iterable[Identified]) -> str:
 def validate_participants(ids: list[str], actors: Mapping[str, Actor], label: str) -> None:
     distinct(ids, label)
     if any(actor_id not in actors for actor_id in ids):
-        raise ValueError(f"{label} must contain distinct known actors")
+        raise OperationFailed(f"{label} must contain distinct known actors")

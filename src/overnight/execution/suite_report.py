@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from math import comb
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from overnight.execution.suite import Suite
 
@@ -59,17 +59,27 @@ class LeaderComparison(ReportModel):
     swap_flip: float | None
 
 
+class PairedDelta(ReportModel):
+    case_id: str
+    parent_case: str
+    difference: float
+
+
 class ArmReport(ReportModel):
     arm_id: str
     ranked: bool
     mean: float | None
     score: float | None
     interval: tuple[float, float] | None
+    score_interval: tuple[float, float] | None = None
+    crash_inclusive_mean: float | None = None
     pass_all: float | None
     pass_any: float | None
     rerun_flip: float | None
     counts: OutcomeCounts
     versus_leader: LeaderComparison | None
+    versus_baseline: LeaderComparison | None = None
+    paired_deltas: list[PairedDelta] = Field(default_factory=list)
     spend: ArmSpend
     cases: list[CaseResult]
 
@@ -81,6 +91,7 @@ class SuiteReport(ReportModel):
     resamples: int
     bootstrap_seed: int
     leader: str | None
+    baseline_arm: str | None = None
     complete: bool
     arms: list[ArmReport]
 
@@ -136,23 +147,6 @@ def _interval(samples: Sequence[float]) -> tuple[float, float]:
     return quantiles[0], quantiles[-1]
 
 
-def _bootstrap(
-    arms: Mapping[str, Sequence[Sequence[int]]], resamples: int, seed: int
-) -> dict[str, list[float]]:
-    rng = random.Random(f"overnight-suite-v1:{seed}")
-    cases = len(next(iter(arms.values())))
-    samples: dict[str, list[float]] = {arm: [] for arm in arms}
-    for _ in range(resamples):
-        draw = rng.choices(range(cases), k=cases)
-        for arm, cells in arms.items():
-            total = 0.0
-            for case in draw:
-                attempts = cells[case]
-                total += sum(rng.choices(attempts, k=len(attempts))) / len(attempts)
-            samples[arm].append(total / cases)
-    return samples
-
-
 def _with_rates(spend: ArmSpend, passes: int, ran: int) -> ArmSpend:
     return spend.model_copy(
         update={
@@ -191,6 +185,107 @@ def _counts(outcomes: Iterable[AttemptOutcome], retries: int) -> OutcomeCounts:
     )
 
 
+def _bootstrap_clusters(
+    arms: Mapping[str, Sequence[Sequence[float]]],
+    clusters: Sequence[Sequence[int]],
+    resamples: int,
+    seed: int,
+) -> dict[str, list[float]]:
+    """Two-stage cluster bootstrap: resample clusters (families or singleton cases), then attempts."""
+    rng = random.Random(f"overnight-suite-v1:{seed}")
+    num_clusters = len(clusters)
+    samples: dict[str, list[float]] = {arm: [] for arm in arms}
+    for _ in range(resamples):
+        drawn_clusters = rng.choices(range(num_clusters), k=num_clusters)
+        drawn_cases = [
+            case_idx for cluster_idx in drawn_clusters for case_idx in clusters[cluster_idx]
+        ]
+        total_cases = len(drawn_cases)
+        for arm, cells in arms.items():
+            total = 0.0
+            for case_idx in drawn_cases:
+                attempts = cells[case_idx]
+                total += sum(rng.choices(attempts, k=len(attempts))) / len(attempts)
+            samples[arm].append(total / total_cases)
+    return samples
+
+
+def _case_clusters(suite: Suite) -> list[list[int]]:
+    grouped: dict[str, list[int]] = {}
+    order: list[str] = []
+    for index, case in enumerate(suite.cases):
+        key = f"family:{case.family}" if case.family is not None else f"case:{case.id}"
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(index)
+    return [grouped[key] for key in order]
+
+
+def _crash_inclusive_mean(all_outcomes: Sequence[Sequence[AttemptOutcome]]) -> float | None:
+    means: list[float] = []
+    for items in all_outcomes:
+        eligible = [
+            1.0 if outcome == "passed" else 0.0
+            for outcome in items
+            if outcome in SCORED or outcome == "agent_failed"
+        ]
+        if not eligible:
+            return None
+        means.append(sum(eligible) / len(eligible))
+    return sum(means) / len(means) if means else None
+
+
+def _paired_deltas(suite: Suite, case_rates: Mapping[str, float]) -> list[PairedDelta]:
+    deltas: list[PairedDelta] = []
+    for case in suite.cases:
+        if (
+            case.parent_case is not None
+            and case.id in case_rates
+            and case.parent_case in case_rates
+        ):
+            deltas.append(
+                PairedDelta(
+                    case_id=case.id,
+                    parent_case=case.parent_case,
+                    difference=case_rates[case.id] - case_rates[case.parent_case],
+                )
+            )
+    return deltas
+
+
+def _compare_arms(
+    arm_id: str,
+    reference_id: str,
+    means: Mapping[str, float],
+    values: Mapping[str, Sequence[Sequence[int]]],
+    samples: Mapping[str, Sequence[float]],
+    enough_clusters: bool,
+) -> LeaderComparison:
+    interval = (
+        _interval(
+            [
+                left - right
+                for left, right in zip(samples[arm_id], samples[reference_id], strict=True)
+            ]
+        )
+        if enough_clusters and arm_id in samples and reference_id in samples
+        else None
+    )
+    cells = values[arm_id]
+    return LeaderComparison(
+        leader=reference_id,
+        difference=means[arm_id] - means[reference_id],
+        interval=interval,
+        tied=None if interval is None else interval[0] <= 0 <= interval[1],
+        swap_flip=sum(
+            swap_flip(mine, theirs)
+            for mine, theirs in zip(cells, values[reference_id], strict=True)
+        )
+        / len(cells),
+    )
+
+
 def summarize_suite(
     suite: Suite,
     outcomes: Mapping[tuple[str, str], Sequence[AttemptOutcome]],
@@ -214,42 +309,51 @@ def summarize_suite(
         ]
         for arm in suite.arms
     }
+    ranked_scores: dict[str, list[list[float]]] = {}
+    for arm_id, cells in score_cells.items():
+        if arm_id in ranked and all(
+            len(cell) == suite.attempts and all(v is not None for v in cell) for cell in cells
+        ):
+            ranked_scores[arm_id] = [[float(v) for v in cell if v is not None] for cell in cells]
     rates = {arm: [sum(cell) / len(cell) for cell in cells] for arm, cells in ranked.items()}
     means = {arm: sum(cases) / len(cases) for arm, cases in rates.items()}
     leader = max(means, key=lambda arm: means[arm], default=None)
-    enough_cases = len(case_ids) >= MIN_INTERVAL_CASES
+    clusters = _case_clusters(suite)
+    enough_cases = len(clusters) >= MIN_INTERVAL_CASES
     samples = (
-        _bootstrap(ranked, suite.resamples, suite.bootstrap_seed) if ranked and enough_cases else {}
+        _bootstrap_clusters(ranked, clusters, suite.resamples, suite.bootstrap_seed)
+        if ranked and enough_cases
+        else {}
+    )
+    score_samples = (
+        _bootstrap_clusters(ranked_scores, clusters, suite.resamples, suite.bootstrap_seed + 1)
+        if ranked_scores and enough_cases
+        else {}
     )
 
     reports: list[ArmReport] = []
     for arm in suite.arms:
         cells = values[arm.id]
         all_outcomes = [outcomes[arm.id, case] for case in case_ids]
-        comparison = None
-        if leader is not None and arm.id in ranked and arm.id != leader:
-            interval = (
-                _interval(
-                    [
-                        left - right
-                        for left, right in zip(samples[arm.id], samples[leader], strict=True)
-                    ]
-                )
-                if enough_cases
-                else None
-            )
-            comparison = LeaderComparison(
-                leader=leader,
-                difference=means[arm.id] - means[leader],
-                interval=interval,
-                tied=None if interval is None else interval[0] <= 0 <= interval[1],
-                swap_flip=sum(
-                    swap_flip(mine, theirs)
-                    for mine, theirs in zip(cells, values[leader], strict=True)
-                )
-                / len(cells),
-            )
+        comparison = (
+            _compare_arms(arm.id, leader, means, values, samples, enough_cases)
+            if leader is not None and arm.id in ranked and arm.id != leader
+            else None
+        )
+        baseline_cmp = (
+            _compare_arms(arm.id, suite.baseline_arm, means, values, samples, enough_cases)
+            if suite.baseline_arm is not None
+            and suite.baseline_arm in ranked
+            and arm.id in ranked
+            and arm.id != suite.baseline_arm
+            else None
+        )
         statistics_known = arm.id in ranked
+        case_rate_map = (
+            {case_ids[idx]: rates[arm.id][idx] for idx in range(len(case_ids))}
+            if statistics_known
+            else {}
+        )
         reports.append(
             ArmReport(
                 arm_id=arm.id,
@@ -257,6 +361,10 @@ def summarize_suite(
                 mean=means.get(arm.id),
                 score=_score_mean(score_cells[arm.id]) if statistics_known else None,
                 interval=_interval(samples[arm.id]) if arm.id in samples else None,
+                score_interval=_interval(score_samples[arm.id])
+                if arm.id in score_samples
+                else None,
+                crash_inclusive_mean=_crash_inclusive_mean(all_outcomes),
                 pass_all=_cell_mean(cells, pass_all, suite.attempts) if statistics_known else None,
                 pass_any=_cell_mean(cells, pass_any, suite.attempts) if statistics_known else None,
                 rerun_flip=_flip_mean(cells) if statistics_known else None,
@@ -265,6 +373,8 @@ def summarize_suite(
                     (retries or {}).get(arm.id, 0),
                 ),
                 versus_leader=comparison,
+                versus_baseline=baseline_cmp,
+                paired_deltas=_paired_deltas(suite, case_rate_map),
                 spend=_with_rates(
                     (spend or {}).get(arm.id, ArmSpend()),
                     sum(sum(cell) for cell in cells),
@@ -291,6 +401,7 @@ def summarize_suite(
         resamples=suite.resamples,
         bootstrap_seed=suite.bootstrap_seed,
         leader=leader,
+        baseline_arm=suite.baseline_arm,
         complete=all(outcome in SCORED for items in outcomes.values() for outcome in items),
         arms=reports,
     )

@@ -156,15 +156,15 @@ function rowLabel(lane: Lane, id: string, kind: string | undefined): string {
 
 function rowIcon(lane: Lane, kind: string | undefined): string {
   if (lane === "services") return serviceIcon(kind);
-  return { operator: "user", agent: "arden", tools: "tool", people: "user", services: "records", views: "view", system: "outage" }[lane];
+  return { operator: "user", agent: "agent", tools: "tool", people: "user", services: "records", views: "view", system: "outage" }[lane];
 }
 
 export const distinctTimes = (chips: Chip[]): number[] => [...new Set(chips.map((c) => c.t))].sort((a, b) => a - b);
 
 export function runStatus(verdict: string | null | undefined, complete = true): RunStatus {
-  if (verdict === "ungraded") return "ungraded";
   if (verdict === "passed") return "pass";
   if (verdict === "failed") return "fail";
+  if (verdict === "invalid") return "invalid";
   if (!complete || !verdict) return "incomplete";
   return "unknown";
 }

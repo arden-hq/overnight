@@ -3,7 +3,7 @@ from typing import Annotated
 
 from pydantic import Field, model_validator
 
-from overnight.adapters.provider import Provider
+from overnight.adapters.provider import DEFAULT_MODEL, Provider
 from overnight.adapters.provider_relay import RequestBudget
 from overnight.domain.contracts import Contract
 
@@ -49,7 +49,7 @@ class PrimeOptions(RequestBudget):
             "factory",
         ]
     )
-    model: str = "openai/gpt-6-luna"
+    model: str = DEFAULT_MODEL
 
     @model_validator(mode="after")
     def require_autonomous_mode(self):

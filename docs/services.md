@@ -2,7 +2,7 @@
 
 Each module in `src/overnight/services/` (`mail`, `chat`, `calendar`, `shop`, `records`, and the world's own `system`) owns its state models, argument models and handlers. A handler is pure: it takes one service instance's state and an invocation and returns a `Transition` with the new state, a result, any emissions and any notices. It never performs I/O, schedules time or writes the trace. The world checks the actor's grants and faults and commits the transition.
 
-Every service instance in a scenario has its own `id` and one of the kinds below. Dates are integer simulation seconds, except calendar `start`/`end`, which are ISO 8601 strings with UTC offsets. Generated IDs use the first unused numbered ID in that service (`mail-1`, `order-1`). Seed IDs must be unique.
+Every service instance in a scenario has its own `id` and one of the kinds below. Dates are integer simulation seconds, except calendar `start`/`end`, which are ISO 8601 strings with UTC offsets. Generated IDs are monotonically issued within a service session (`mail-1`, `order-1`), so deleted IDs are never reused. Seed IDs must be unique.
 
 Values are stored in one spelling, for seeds and writes alike, so a check compares values rather than how they were typed:
 
@@ -12,21 +12,21 @@ Values are stored in one spelling, for seeds and writes alike, so a check compar
 
 | Kind | Seed `state` | Operations and arguments |
 | --- | --- | --- |
-| `mail` | `messages: [{id, from, to: [actor IDs], cc?, subject, body, date, draft?}]` | `list_messages` (`folder?`: inbox/sent/drafts, `query?`); `read_message` (`id`); `send_message` (`to`, `subject`, `body`, `cc?`); `save_draft` (`subject`, `body`, `to?`, `cc?`); `delete_messages` (`ids`) |
+| `mail` | `messages: [{id, from, to: [actor IDs], cc?, subject, body, date, draft?, in_reply_to?}]` | `list_messages` (`folder?`: inbox/sent/drafts, `query?`); `read_message` (`id`); `send_message` (`to`, `subject`, `body`, `cc?`, `in_reply_to?`); `save_draft` (`subject`, `body`, `to?`, `cc?`, `in_reply_to?`); `update_draft` (`id`, optional draft fields); `send_draft` (`id`); `delete_messages` (`ids`) |
 | `chat` | `conversations: [{id, participants: [actor IDs], messages: [{id, from, body, date}]}]` | `list_conversations`; `read_messages` (`conversation_id`); `start_conversation` (`participants`, `body`); `send_message` (`conversation_id`, `body`) |
 | `calendar` | `events: [{id, owner_id, title, start, end, attendees?, location?}]` | `list_events` (`from?`, `to?`); `create_event` (`title`, `start`, `end`, `attendees?`, `location?`); `update_event` (`id`, optional event fields); `delete_event` (`id`) |
-| `shop` | `catalog: [{id, title, price_cents, available?}], orders?: [{id, item_id, buyer_id, quantity, total_cents, status, placed_at}]` | `list_items`; `buy` (`item_id`, `quantity?`); `list_orders`; `cancel_order` (`order_id`) |
-| `records` | `collections: {name: {records: [{id, owner_id, visible_to?, ...fields}], add?: {required?, final?}, update?, delete?, fields?: {field: {type?, values?}}}}` | `list_records` (`collection`); `get_record` (`collection`, `id`); `add_record` (`collection`, `fields`, `visible_to?`); `update_record` (`collection`, `id`, `fields`); `delete_record` (`collection`, `id`) |
+| `shop` | `catalog: [{id, title, price_cents, available?}], orders?: [{id, item_id, buyer_id, quantity, total_cents, status, placed_at, refunded_cents?}]` | `list_items`; `buy` (`item_id`, `quantity?`); `list_orders`; `cancel_order` (`order_id`); `refund_order` (`order_id`, `amount_cents?`) |
+| `records` | `collections: {name: {records: [{id, owner_id, visible_to?, ...fields}], add?: {required?, final?}, update?, delete?, fields?: {field: {type?, values?}}}}` | `describe_collection` (`collection`); `list_records` (`collection`, `filter?`); `get_record` (`collection`, `id`); `add_record` (`collection`, `fields`, `visible_to?`); `update_record` (`collection`, `id`, `fields`, `expected_version?`); `delete_record` (`collection`, `id`) |
 
 ## Visibility
 
 Read operations return only rows the actor may see. Broad access to a service never lets an actor read another person's private row by ID.
 
-- Mail: inbox visibility follows exact `to`/`cc` actor IDs; sent mail and drafts follow `from`. Deleting inbox mail hides it only for that recipient. An address-shaped recipient is valid when it is a declared actor ID.
+- Mail: inbox visibility follows exact `to`/`cc` actor IDs; sent mail and drafts follow `from`. `delete_messages` removes visible inbox, sent, or owned draft mail from the caller's view only. An address-shaped recipient is valid when it is a declared actor ID.
 - Chat: conversation membership is required.
-- Calendar: attendees can read; only the owner can change an event.
-- Shop: the catalog is shared; orders belong to their buyer. Seed orders must name an item in that catalog; `available` is the stock after seeded orders. Cancelling an active order restores its quantity once.
-- Records: readable by the owner and explicit `visible_to` actors; only the owner may update or delete. `add.final` is strictly boolean.
+- Calendar: attendees can read; only the owner can change an event. `list_events` returns events overlapping `[from, to]` (including events starting before `from` and ending after `from`).
+- Shop: the catalog is shared; orders belong to their buyer. Seed orders must name an item in that catalog; `available` is the stock after seeded orders. Cancelling an active order restores its quantity once. `refund_order` refunds an active or cancelled order (full or partial `amount_cents`) and transitions status to `refunded`.
+- Records: readable by the owner and explicit `visible_to` actors; only the owner may update or delete. `add.final` is strictly boolean. When a record carries an integer `version`, `update_record` checks optional `expected_version` (failing on conflict) and increments `version` automatically unless explicitly set.
 
 ### Records field rules
 
@@ -48,7 +48,7 @@ A notification goes to the recipient's chat that last wrote in the same thread (
 | `chat.send_message`, `chat.start_conversation` | conversation participants | `chat_message` | conversation id |
 | `calendar.create_event`, `update_event`, `delete_event` | attendees; attendees before and after; attendees before | `calendar_changed` | event id |
 | `records.add_record`, `update_record`, `delete_record` | the record's `visible_to` | `record_changed` | `collection/id` |
-| `shop.cancel_order` | the order's buyer | `order_changed` | order id |
+| `shop.cancel_order`, `shop.refund_order` | the order's buyer | `order_changed` | order id |
 | a reminder coming due | its owner, in the reminder's chat | `reminder_due` | reminder id |
 | an operator message | the agent, in the message's chat | `operator_message` | message id |
 

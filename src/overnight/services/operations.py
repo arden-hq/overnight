@@ -8,7 +8,14 @@ from jsonschema import Draft202012Validator, validators
 from jsonschema import ValidationError as SchemaError
 from pydantic import ValidationError
 
-from overnight.domain.contracts import Contract, Invocation, JsonObject, Reference, TrimmedText
+from overnight.domain.contracts import (
+    Contract,
+    Invocation,
+    JsonObject,
+    OperationFailed,
+    Reference,
+    TrimmedText,
+)
 from overnight.domain.immutable import FrozenObject
 from overnight.domain.models import Actor, Context, Transition
 from overnight.domain.values import json_object
@@ -155,6 +162,22 @@ class Service[S: State]:
         raise NotImplementedError
 
 
+def _collect_state_ids(value: object, seen: set[str]) -> None:
+    match value:
+        case State():
+            row_id = getattr(value, "id", None)
+            if type(row_id) is str:
+                seen.add(row_id)
+            for field_name in type(value).model_fields:
+                _collect_state_ids(getattr(value, field_name), seen)
+        case Mapping():
+            for item in value.values():
+                _collect_state_ids(item, seen)
+        case list() | tuple():
+            for item in value:
+                _collect_state_ids(item, seen)
+
+
 class ServiceSession[S: State]:
     def __init__(
         self, definition: Service[S], state: JsonObject, actors: Mapping[str, Actor]
@@ -163,6 +186,8 @@ class ServiceSession[S: State]:
         self._actors = actors
         self._state = definition.state_model.model_validate(state)
         definition.validate_actors(self._state, actors)
+        self._issued_ids: set[str] = set()
+        _collect_state_ids(self._state, self._issued_ids)
 
     @property
     def operations(self) -> Mapping[str, Operation[S]]:
@@ -171,9 +196,19 @@ class ServiceSession[S: State]:
     def prepare(self, invocation: Invocation, context: Context) -> Transition[S]:
         operation = self.operations.get(invocation.operation)
         if operation is None:
-            raise ValueError(f"Unknown operation: {invocation.operation}")
+            raise OperationFailed(f"Unknown operation: {invocation.operation}")
         candidate = self._state.model_copy(deep=True)
-        result = operation.invoke(candidate, json_object(invocation.args), context)
+        scoped = Context(
+            now=context.now,
+            actor=context.actor,
+            actors=context.actors,
+            service_id=context.service_id,
+            chat_id=context.chat_id,
+            task_id=context.task_id,
+            notices=context.notices,
+            reserved_ids=context.reserved_ids | frozenset(self._issued_ids),
+        )
+        result = operation.invoke(candidate, json_object(invocation.args), scoped)
         if isinstance(result, Transition):
             transition = result
         else:
@@ -205,6 +240,7 @@ class ServiceSession[S: State]:
             raise TypeError("operation returned state of the wrong service kind")
         changed = self._state != transition.new_state
         self._state = transition.new_state
+        _collect_state_ids(self._state, self._issued_ids)
         return changed
 
     def observe(self, actor: Actor, context: Context) -> JsonObject:

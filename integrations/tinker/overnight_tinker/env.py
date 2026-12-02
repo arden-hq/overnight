@@ -1,8 +1,9 @@
 import asyncio
+import atexit
 import contextlib
 import json
 import os
-import signal
+import shutil
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -14,6 +15,12 @@ from uuid import uuid4
 
 import tinker
 from aiohttp import web
+from overnight_rollout_client import (
+    build_worker_command,
+    host_bind_address,
+    interrupt_then_kill_group_async,
+    parse_rollout_result,
+)
 from tinker_cookbook import model_info, renderers
 from tinker_cookbook.capture.proxy.app import ProxyDeps, make_app
 from tinker_cookbook.completers import StopCondition
@@ -31,7 +38,6 @@ from tinker_cookbook.tokenizer_utils import get_tokenizer
 from overnight_tinker.cases import Case, has_persona
 
 POLICY_KEY = "OVERNIGHT_POLICY_KEY"
-INTERRUPT_GRACE_SECONDS = 20.0
 OUTERMOST_MIDDLEWARE = 0
 
 
@@ -93,7 +99,9 @@ def _renderer(model_name: str, renderer_name: str | None) -> renderers.Renderer:
 
 @cache
 def _default_root() -> Path:
-    return Path(tempfile.mkdtemp(prefix="overnight-tinker-"))
+    path = Path(tempfile.mkdtemp(prefix="overnight-tinker-"))
+    atexit.register(shutil.rmtree, path, True)
+    return path
 
 
 @dataclass(frozen=True)
@@ -145,17 +153,12 @@ def episode_request(
 
 
 def reward(result: dict[str, Any]) -> tuple[float, dict[str, float]]:
-    if "error" in result:
-        raise OvernightError(f"Overnight refused the episode: {result['error']}")
-    failure = result["failure"]
-    metrics = {"overnight/passed": float(result["verdict"] == "passed")}
-    if failure is not None and failure["kind"] == "agent":
-        return 0.0, metrics | {"overnight/agent_failure": 1.0}
-    if failure is not None:
-        raise OvernightError(f"Overnight infrastructure failure: {failure}")
-    if result["score"] is None:
-        raise OvernightError(f"Overnight returned no score (verdict {result['verdict']})")
-    return float(result["score"]), metrics | {"overnight/agent_failure": 0.0}
+    outcome = parse_rollout_result(result, OvernightError)
+    metrics = {
+        "overnight/passed": float(outcome.passed),
+        "overnight/agent_failure": float(outcome.agent_failure),
+    }
+    return outcome.reward, metrics
 
 
 class OvernightEnv(Env):
@@ -167,13 +170,11 @@ class OvernightEnv(Env):
         self.episode = uuid4().hex
         sampling = config.sampling_turn_timeout_seconds or config.rollout_timeout_seconds
         if sampling is not None:
-            # Read by the cookbook's rollout loop: a sampling call past it raises, and the
-            # episode is dropped. The episode's own deadline is this env's (`_next_policy_call`), so a
-            # deadline that falls while the sampler works is never scored.
             self.rollout_limits = RolloutLimits(sampling_turn_timeout_seconds=sampling)
         self.result: dict[str, Any] | None = None
         self._sampling_client = _SamplingClientAnsweredByEnv()
         self._current: _Pending | None = None
+        self._calls_seen = 0
         self._proxy_errors: list[str] = []
         self._deadline: float | None = None
         self._agent_ran_out_of_time = False
@@ -189,7 +190,9 @@ class OvernightEnv(Env):
             await self._start()
             pending = await self._next_policy_call()
             if pending is None:
-                return _ended_without_policy_call(*self._final())
+                score, metrics = self._final()
+                self.close_soon()
+                return _ended_without_policy_call(score, metrics)
             return pending.prompt, pending.stop
         except BaseException:
             self.close_soon()
@@ -208,6 +211,7 @@ class OvernightEnv(Env):
             if pending is not None:
                 return StepResult(0.0, False, pending.prompt, pending.stop)
             score, metrics = self._final()
+            self.close_soon()
             return StepResult(score, True, tinker.ModelInput.empty(), [], metrics)
         except BaseException:
             self.close_soon()
@@ -223,10 +227,13 @@ class OvernightEnv(Env):
         app.middlewares.insert(OUTERMOST_MIDDLEWARE, self._record_unserved_request)
         self._runner = web.AppRunner(app, handler_cancellation=True)
         await self._runner.setup()
-        await web.TCPSite(self._runner, "127.0.0.1", 0).start()
+        bind_host = host_bind_address(
+            contained=isinstance(self.config.agent, dict) and "container" in self.config.agent
+        )
+        await web.TCPSite(self._runner, bind_host, 0).start()
         _host, port = self._runner.addresses[0][:2]
         request = episode_request(
-            self.config, self.case, self.episode, f"http://127.0.0.1:{port}/v1"
+            self.config, self.case, self.episode, f"http://{bind_host}:{port}/v1"
         )
         if self.config.rollout_timeout_seconds is not None:
             loop = asyncio.get_running_loop()
@@ -257,6 +264,7 @@ class OvernightEnv(Env):
         remaining = None
         if self._deadline is not None:
             remaining = max(0.0, self._deadline - asyncio.get_running_loop().time())
+        pending_call: _Pending | None = None
         try:
             await asyncio.wait(
                 {getter, self._worker}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
@@ -265,11 +273,25 @@ class OvernightEnv(Env):
             if not getter.done():
                 getter.cancel()
             elif not getter.cancelled():
-                self._current = getter.result()
+                pending_call = getter.result()
         if self._worker.done():
+            # If the worker exited while a policy call was still queued/unanswered, cancel it
+            # and record an unanswered-call error so we never silently train on partial traces.
+            if pending_call is not None and not pending_call.answer.done():
+                pending_call.answer.cancel()
+                self._proxy_errors.append("worker exited with an unanswered policy call in queue")
+            while not self._sampling_client.requests.empty():
+                extra = self._sampling_client.requests.get_nowait()
+                if not extra.answer.done():
+                    extra.answer.cancel()
+                    self._proxy_errors.append(
+                        "worker exited with an unanswered policy call in queue"
+                    )
             self.result = self._worker.result()
             return None
-        if getter.done() and not getter.cancelled():
+        if pending_call is not None:
+            self._current = pending_call
+            self._calls_seen += 1
             return self._current
         self._agent_ran_out_of_time = True
         self.close_soon()
@@ -279,6 +301,10 @@ class OvernightEnv(Env):
         if self._proxy_errors:
             raise OvernightError(f"the policy proxy failed a harness call: {self._proxy_errors[0]}")
         if self._agent_ran_out_of_time:
+            if self._calls_seen == 0:
+                raise OvernightError(
+                    "the rollout deadline passed before any policy call reached the sampler"
+                )
             return 0.0, {"overnight/agent_failure": 0.0, "stop/rollout_timeout": 1.0}
         assert self.result is not None
         score, metrics = reward(self.result)
@@ -286,12 +312,12 @@ class OvernightEnv(Env):
 
     async def _run_worker(self, line: str, environ: dict[str, str]) -> dict[str, Any]:
         root = Path(self.config.root) if self.config.root else _default_root()
-        command = [self.config.python, "-m", "overnight.adapters.rollout", "--root", str(root)]
-        command += ["--clean-env", "--pass-env", POLICY_KEY]
-        for name in self.config.pass_env:
-            command += ["--pass-env", name]
-        if self.config.keep:
-            command.append("--keep")
+        command = build_worker_command(
+            self.config.python,
+            root,
+            pass_env=(POLICY_KEY, *self.config.pass_env),
+            keep=self.config.keep,
+        )
         self._process = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,
@@ -303,7 +329,7 @@ class OvernightEnv(Env):
         try:
             stdout, stderr = await self._process.communicate(line.encode() + b"\n")
         except BaseException:
-            await asyncio.shield(_interrupt_then_kill_group(self._process))
+            await asyncio.shield(interrupt_then_kill_group_async(self._process))
             raise
         response = stdout.strip().rsplit(b"\n", 1)[-1]
         if self._process.returncode != 0 or not response:
@@ -330,7 +356,7 @@ class OvernightEnv(Env):
 
     async def _stop_worker_and_so_its_harness(self) -> None:
         if self._process is not None:
-            await _interrupt_then_kill_group(self._process)
+            await interrupt_then_kill_group_async(self._process)
         if self._worker is not None and not self._worker.done():
             self._worker.cancel()
         if self._worker is not None:
@@ -350,19 +376,6 @@ def _ended_without_policy_call(
     return InitialObservationOverflow(score, metrics)
 
 
-async def _interrupt_then_kill_group(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        process.send_signal(signal.SIGINT)
-    try:
-        await asyncio.wait_for(process.wait(), INTERRUPT_GRACE_SECONDS)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        await process.wait()
-
-
 class OvernightEnvGroupBuilder(EnvGroupBuilder):
     """`group_size` episodes of one case. Episodes in flight never share calls. Holds plain
     values only, so it pickles."""
@@ -380,7 +393,6 @@ class OvernightEnvGroupBuilder(EnvGroupBuilder):
         self.__init__(state["config"], state["case"], state["group_size"])
 
     async def make_envs(self) -> Sequence[Env]:
-        # Called again by retrying strategies; every env made is stopped at cleanup.
         envs = [OvernightEnv(self.config, self.case) for _ in range(self.group_size)]
         self._envs += envs
         return envs

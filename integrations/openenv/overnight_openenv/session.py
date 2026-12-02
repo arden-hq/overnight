@@ -1,17 +1,17 @@
 import asyncio
-import contextlib
 import json
 import os
 import re
 import secrets
-import signal
+import shutil
 import socket
 import subprocess
 import tempfile
 import threading
 import time
 from collections import Counter
-from dataclasses import replace
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -31,11 +31,17 @@ from openenv.core.harness.capture.export import export_session
 from openenv.core.harness.capture.server import create_app
 from openenv.core.harness.capture.sessions import Session, Upstream, extract_api_key
 from openenv.core.harness.capture.upstream import training_sampling
+from overnight_rollout_client import (
+    build_worker_command,
+    host_bind_address,
+    interrupt_then_kill_group_sync,
+    normalize_families,
+    parse_rollout_result,
+)
 
 from overnight_openenv.cases import Case, family_cases, overnight_python
 
 POLICY_KEY = "OVERNIGHT_POLICY_KEY"
-INTERRUPT_GRACE_SECONDS = 20.0
 OPENROUTER_PRESET_KEY_VARIABLE = "OPENROUTER_API_KEY"
 EPISODE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
@@ -45,11 +51,20 @@ class OvernightError(RuntimeError):
     engine failed under it. TRL scores the rollout as unscorable and drops it."""
 
 
+@dataclass
+class _CallState:
+    disconnected: asyncio.Event = field(default_factory=asyncio.Event)
+    watcher: asyncio.Task[None] | None = None
+    answered: bool = False
+    status: int | None = None
+
+
 class UnansweredCallsByKey:
     def __init__(self, app: Any) -> None:
         self.app = app
         self.open: Counter[str] = Counter()
         self.abandoned: Counter[str] = Counter()
+        self.proxy_refused: Counter[str] = Counter()
         self.lock = threading.Lock()
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -60,30 +75,28 @@ class UnansweredCallsByKey:
             name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]
         }
         key = extract_api_key(headers) or ""
-        answer_reached_client = False
-        disconnected = asyncio.Event()
-        watcher: asyncio.Task[None] | None = None
+        state = _CallState()
 
         async def watch() -> None:
             # After the body, the server's next message is the client's disconnect.
             message = await receive()
             if message["type"] == "http.disconnect":
-                disconnected.set()
+                state.disconnected.set()
 
         async def receiving() -> Any:
-            nonlocal watcher
-            if watcher is not None:
-                await disconnected.wait()
+            if state.watcher is not None:
+                await state.disconnected.wait()
                 return {"type": "http.disconnect"}
             message = await receive()
             if message["type"] == "http.request" and not message.get("more_body"):
-                watcher = asyncio.ensure_future(watch())
+                state.watcher = asyncio.ensure_future(watch())
             return message
 
         async def sending(message: Any) -> None:
-            nonlocal answer_reached_client
+            if message["type"] == "http.response.start":
+                state.status = int(message.get("status", 0))
             if message["type"] == "http.response.body" and not message.get("more_body"):
-                answer_reached_client = not disconnected.is_set()
+                state.answered = not state.disconnected.is_set()
             await send(message)
 
         with self.lock:
@@ -91,20 +104,36 @@ class UnansweredCallsByKey:
         try:
             await self.app(scope, receiving, sending)
         finally:
-            if watcher is not None and not watcher.done():
-                watcher.cancel()
-            with self.lock:
-                self.open[key] -= 1
-                if disconnected.is_set() and not answer_reached_client:
-                    self.abandoned[key] += 1
+            if state.watcher is not None and not state.watcher.done():
+                state.watcher.cancel()
+            self._finish_call(key, state.disconnected.is_set(), state.answered, state.status)
+
+    def _finish_call(
+        self,
+        key: str,
+        disconnected: bool,
+        answered: bool,
+        status: int | None,
+    ) -> None:
+        with self.lock:
+            self.open[key] -= 1
+            if disconnected and not answered:
+                self.abandoned[key] += 1
+            elif status is not None and status >= 400:
+                self.proxy_refused[key] += 1
 
     def unanswered(self, key: str) -> int:
         with self.lock:
             return max(0, self.open[key]) + self.abandoned[key]
 
+    def refused(self, key: str) -> int:
+        with self.lock:
+            return self.proxy_refused[key]
+
     def forget(self, key: str) -> None:
         with self.lock:
             self.abandoned.pop(key, None)
+            self.proxy_refused.pop(key, None)
             if self.open[key] <= 0:
                 del self.open[key]
 
@@ -113,29 +142,41 @@ class CaptureProxy:
     """OpenEnv's capture proxy on a loopback port of this process. Its session routes are closed
     by a random admin key; this process reads the registry directly."""
 
-    def __init__(self, *, max_output_tokens: int | None) -> None:
+    def __init__(self, *, max_output_tokens: int | None, bind_host: str = "127.0.0.1") -> None:
         self.app = create_app(admin_key=secrets.token_hex(16), max_output_tokens=max_output_tokens)
         self.unanswered_calls = UnansweredCallsByKey(self.app)
+        self.bind_host = bind_host
         listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
+        listener.bind((bind_host, 0))
         self.port: int = listener.getsockname()[1]
         self._server = uvicorn.Server(uvicorn.Config(self.unanswered_calls, log_level="warning"))
-        self._thread = threading.Thread(
-            target=self._server.run, kwargs={"sockets": [listener]}, daemon=True
-        )
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread = threading.Thread(target=self._run_server, args=(listener,), daemon=True)
         self._thread.start()
         deadline = time.monotonic() + 30
-        while not self._server.started:
+        while not self._server.started or self._loop is None:
             if not self._thread.is_alive() or time.monotonic() > deadline:
                 raise RuntimeError("OpenEnv's capture proxy did not start")
             time.sleep(0.05)
 
+    def _run_server(self, listener: socket.socket) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._server.serve(sockets=[listener]))
+        finally:
+            loop.close()
+
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/v1"
+        return f"http://{self.bind_host}:{self.port}/v1"
 
     def open(self, upstream: Upstream, **options: Any) -> Session:
-        client, level = asyncio.run(self.app.state.upstreams.resolve(upstream))
+        assert self._loop is not None
+        client, level = asyncio.run_coroutine_threadsafe(
+            self.app.state.upstreams.resolve(upstream), self._loop
+        ).result(timeout=30)
         upstream = replace(upstream, model=client.served_model or upstream.model)
         return self.app.state.registry.create(upstream=upstream, capture_level=level, **options)
 
@@ -159,16 +200,7 @@ def operator_key_variable(operator_model: dict[str, Any]) -> str:
 
 class OvernightSession(ResourceSession):
     """One Overnight episode. `wait_for_completion` runs it; `fetch_training_trace` returns the
-    policy calls the proxy captured; `verify` returns Overnight's reward.
-
-    `wait_for_completion` returns 0 for a graded episode, and 1 when the agent under training
-    failed it: its reward is 0, and a capture TRL cannot train on is dropped, never a contract
-    error. An agent out of time with every policy call answered also scores 0: it raises
-    `TimeoutError`, TRL's timed-out path, when its capture is trainable, and returns 1 otherwise.
-    It raises `OvernightError`, which TRL scores as unscorable, when the episode says nothing
-    about the policy: a policy call the engine had not answered when the episode ended, an engine
-    fault on any policy call, an infrastructure failure, a refused request, an ungraded result,
-    or a graded episode with no captured call or a capture TRL cannot train on."""
+    policy calls the proxy captured; `verify` returns Overnight's reward."""
 
     def __init__(
         self,
@@ -216,47 +248,51 @@ class OvernightSession(ResourceSession):
             self._closed = True
             process = self._process
         if process is not None:
-            _interrupt_then_kill_group(process)
+            interrupt_then_kill_group_sync(process)
         self._proxy.close(self._capture)
 
     def wait_for_completion(self, timeout_s: float | None = None) -> int:
-        result = self._run_worker(self._timeout_s if timeout_s is None else timeout_s)
+        effective_timeout = self._timeout_s if timeout_s is None else timeout_s
+        result = self._run_worker(effective_timeout)
         if self._capture.upstream_errors:
             raise OvernightError(
                 f"{self._capture.upstream_errors} policy call(s) failed at the engine"
             )
+        refused = self._proxy.unanswered_calls.refused(self._capture.session_id)
+        if refused:
+            raise OvernightError(f"{refused} policy call(s) were refused by the capture proxy")
         if result is None:
+            if not self._capture.graph.stats()["n_turns"]:
+                raise OvernightError(
+                    f"the deadline ({effective_timeout}s) passed before any policy call completed"
+                )
             self.result = {"episode": self._request["id"], "timed_out": True}
             self.reward = 0.0
             if self._untrainable_reason() is None:
-                raise TimeoutError(f"the agent ran past {self._timeout_s} seconds")
+                raise TimeoutError(f"the agent ran past {effective_timeout} seconds")
             return 1
-        if "error" in result:
-            raise OvernightError(f"Overnight refused the episode: {result['error']}")
-        failure = result["failure"]
+        outcome = parse_rollout_result(result, OvernightError)
         self.result = {
             "episode": result["id"],
             "scenario_id": result["scenario_id"],
             "verdict": result["verdict"],
+            "disposition": outcome.disposition,
             "score": result["score"],
-            "failure": failure,
+            "reward": outcome.reward,
+            "failure": result["failure"],
             "policy_model": result["policy_model"],
             "usage": result["usage"],
             "operator_usage": result["operator_usage"],
         }
-        if failure is not None and failure["kind"] == "agent":
+        if outcome.agent_failure:
             self.reward = 0.0
             return 1
-        if failure is not None:
-            raise OvernightError(f"Overnight infrastructure failure: {failure}")
-        if result["score"] is None:
-            raise OvernightError(f"Overnight returned no score (verdict {result['verdict']})")
         if not self._capture.graph.stats()["n_turns"]:
             raise OvernightError("the episode was graded but no policy call reached the proxy")
         problem = self._untrainable_reason()
         if problem is not None:
             raise OvernightError(f"the capture cannot be trained on: {problem}")
-        self.reward = float(result["score"])
+        self.reward = outcome.reward
         return 0
 
     def _untrainable_reason(self) -> str | None:
@@ -289,14 +325,14 @@ class OvernightSession(ResourceSession):
             stdout, stderr = process.communicate(line, timeout=timeout_s)
         except subprocess.TimeoutExpired:
             unanswered = self._proxy.unanswered_calls.unanswered(self._capture.session_id)
-            _interrupt_then_kill_group(process, drain_pipes=True)
+            interrupt_then_kill_group_sync(process, drain_pipes=True)
             if unanswered:
                 raise OvernightError(
                     f"the deadline passed with {unanswered} policy call(s) at the engine"
                 ) from None
             return None
         except BaseException:
-            _interrupt_then_kill_group(process, drain_pipes=True)
+            interrupt_then_kill_group_sync(process, drain_pipes=True)
             raise
         unanswered = self._proxy.unanswered_calls.unanswered(self._capture.session_id)
         if unanswered:
@@ -310,47 +346,12 @@ class OvernightSession(ResourceSession):
         return json.loads(response)
 
 
-def _interrupt_then_kill_group(process: subprocess.Popen[bytes], drain_pipes: bool = False) -> None:
-    if process.poll() is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        process.send_signal(signal.SIGINT)
-    finish = process.communicate if drain_pipes else process.wait
-    try:
-        finish(timeout=INTERRUPT_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        finish()
-
-
 class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
-    """Sessions over the cases of one generated family, for `HarnessAsyncGRPOTrainer`.
-
-    Args:
-        family: A folder written by `overnight generate`. Overnight's split check against
-            `held_out` (default: the repository's `examples`) must pass before any case loads.
-        llm_url: The engine TRL samples from and syncs weights into, for example vLLM with
-            `--return-tokens-as-token-ids --logprobs-mode processed_logprobs`.
-        model: The served model name. TRL sets it per session to the current LoRA adapter.
-        agent: An Overnight agent document, or its path, that names the policy with
-            `{policy.base_url}`, `{policy.api_key_env}` and `{policy.model}`.
-        operator_model: Overnight's `OperatorModel` for persona cases: a fixed model that is not
-            the policy. Its key is read from its variable here and sent on the worker's input.
-        sampling: The full-vocabulary training policy; TRL passes it from its config.
-        engine_api_key_env: The variable holding the engine's key, if it needs one. The key stays
-            in the proxy.
-        agent_timeout_s: The episode's deadline, setup and grading included. Past it the worker
-            is interrupted; the episode scores 0 when every policy call was answered and is
-            unscorable when one was still at the engine.
-        max_model_calls: The proxy's per-episode call budget; 0 leaves it to the connector's cap.
-        pass_env: Variables of the trainer's environment the worker keeps beside its own allow
-            list (`overnight.adapters.rollout --clean-env`).
-    """
+    """Sessions over the cases of one or more generated families, for `HarnessAsyncGRPOTrainer`."""
 
     def __init__(
         self,
-        family: str | Path,
+        family: str | Path | Sequence[str | Path],
         *,
         llm_url: str,
         model: str,
@@ -383,7 +384,8 @@ class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
                 "the agent must name {policy.base_url} and {policy.api_key_env}, so its calls "
                 "reach the capture proxy under its session key"
             )
-        self.family = Path(family)
+        self.families = normalize_families(family)
+        self.family = self.families[0]
         self.held_out = [Path(folder) for folder in held_out or []]
         self.python = python or overnight_python()
         self.llm_url = llm_url
@@ -396,6 +398,7 @@ class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
         self.max_model_calls = max_model_calls
         self.max_output_tokens = max_output_tokens
         self.pass_env = tuple(pass_env)
+        self._owns_root = root is None
         self.root = Path(root) if root is not None else None
         self.keep = keep
         self._cases: dict[str, Case] | None = None
@@ -413,7 +416,7 @@ class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
     def cases(self) -> dict[str, Case]:
         with self._lock:
             if self._cases is None:
-                self._cases = family_cases(self.python, self.family, self.held_out)
+                self._cases = family_cases(self.python, self.families, self.held_out)
             return self._cases
 
     def prompt_rows(self) -> list[dict[str, Any]]:
@@ -426,7 +429,12 @@ class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
     def proxy(self) -> CaptureProxy:
         with self._lock:
             if self._proxy is None:
-                self._proxy = CaptureProxy(max_output_tokens=self.max_output_tokens)
+                self._proxy = CaptureProxy(
+                    max_output_tokens=self.max_output_tokens,
+                    bind_host=host_bind_address(
+                        contained=isinstance(self.agent, dict) and "container" in self.agent
+                    ),
+                )
                 if self.root is None:
                     self.root = Path(tempfile.mkdtemp(prefix="overnight-openenv-"))
             return self._proxy
@@ -434,14 +442,20 @@ class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
     def close(self) -> None:
         with self._lock:
             proxy, self._proxy = self._proxy, None
+            root = self.root if self._owns_root and not self.keep else None
+            if root is not None:
+                self.root = None
         if proxy is not None:
             proxy.stop()
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
 
     def create(
         self, task: Any, seed: int | None = None, episode_id: str | None = None
     ) -> OvernightSession:
         case = self.cases()[_case_id_from_prompt(task)]
         proxy = self.proxy()
+        assert self.root is not None
         engine_key = os.environ.get(self.engine_api_key_env) if self.engine_api_key_env else None
         capture = proxy.open(
             Upstream(llm_url=self.llm_url, model=self.model, api_key=engine_key),
@@ -465,16 +479,19 @@ class OvernightSessionFactory(ResourceSessionFactory[OvernightSession]):
             request["operator_model"] = self.operator_model
             # On the worker's input, never in its environment, which a host agent can read.
             request["operator_key"] = os.environ[self.operator_key_env]
-        command = [self.python, "-m", "overnight.adapters.rollout", "--root", str(self.root)]
-        for name in (POLICY_KEY, *self.pass_env):
-            command += ["--pass-env", name]
+        command = build_worker_command(
+            self.python,
+            self.root,
+            pass_env=(POLICY_KEY, *self.pass_env),
+            keep=self.keep,
+        )
         return OvernightSession(
             case=case,
             proxy=proxy,
             capture=capture,
             request=request,
             environ=os.environ | {POLICY_KEY: capture.session_id},
-            command=[*command, "--clean-env", *(["--keep"] if self.keep else [])],
+            command=command,
             timeout_s=self.agent_timeout_s,
         )
 

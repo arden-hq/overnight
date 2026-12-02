@@ -42,7 +42,7 @@ class NotificationLog:
         self._delivered: dict[Inbox, set[str]] = {}
         self._waits: dict[str, tuple[PendingWait, Inbox]] = {}
 
-    def post(
+    def prepare_post(
         self,
         *,
         time: int,
@@ -56,8 +56,10 @@ class NotificationLog:
         chat_id: str | None = None,
         chats: Mapping[str, str] | None = None,
         invoker_chat: str | None = None,
+        staged_ids: dict[str, Posted] | None = None,
     ) -> list[Posted]:
         thread_chats = chats or {}
+        pending_ids = staged_ids if staged_ids is not None else {}
         posted: list[Posted] = []
         for recipient in dict.fromkeys(recipients):
             if not self._is_agent_who_sees(recipient, service_id):
@@ -80,13 +82,52 @@ class NotificationLog:
                     summary=summary,
                     chat_id=target,
                 )
-                if self._already_posted(notification):
+                if self._already_posted(notification, pending_ids):
                     continue
                 entry = Posted(recipient, cause, notification)
-                self._log.append(entry)
-                self._ids[notification.id] = entry
+                pending_ids[notification.id] = entry
                 posted.append(entry)
         return posted
+
+    def commit_post(self, entries: Iterable[Posted]) -> list[Posted]:
+        committed: list[Posted] = []
+        for entry in entries:
+            if self._already_posted(entry.notification):
+                continue
+            self._log.append(entry)
+            self._ids[entry.notification.id] = entry
+            committed.append(entry)
+        return committed
+
+    def post(
+        self,
+        *,
+        time: int,
+        cause: str,
+        invoker: str | None,
+        recipients: Iterable[str],
+        kind: NotificationKind,
+        service_id: str | None,
+        ref: str | None,
+        summary: str,
+        chat_id: str | None = None,
+        chats: Mapping[str, str] | None = None,
+        invoker_chat: str | None = None,
+    ) -> list[Posted]:
+        staged = self.prepare_post(
+            time=time,
+            cause=cause,
+            invoker=invoker,
+            recipients=recipients,
+            kind=kind,
+            service_id=service_id,
+            ref=ref,
+            summary=summary,
+            chat_id=chat_id,
+            chats=chats,
+            invoker_chat=invoker_chat,
+        )
+        return self.commit_post(staged)
 
     def _is_agent_who_sees(self, actor_id: str, service_id: str | None) -> bool:
         actor = self._actors.get(actor_id)
@@ -104,8 +145,12 @@ class NotificationLog:
             for chat in self._other_chats(invoker, invoker_chat, thread_chat)
         ]
 
-    def _already_posted(self, notification: Notification) -> bool:
+    def _already_posted(
+        self, notification: Notification, staged_ids: Mapping[str, Posted] | None = None
+    ) -> bool:
         prior = self._ids.get(notification.id)
+        if prior is None and staged_ids is not None:
+            prior = staged_ids.get(notification.id)
         if prior is None:
             return False
         if prior.notification.model_dump(exclude={"time"}) != notification.model_dump(

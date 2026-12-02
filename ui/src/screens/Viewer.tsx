@@ -5,8 +5,8 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Kbd } from "@/components/ui/kbd";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { RunDetail } from "../api/types";
-import { runPath, runsOf, scenarioOfRun, stateAt, useCatalog, useEntries, useResource, useSnapshots } from "../lib/api";
+import type { EvidenceContent, EvidenceList, RunDetail } from "../api/types";
+import { evidenceFilePath, evidenceListPath, runPath, runsOf, scenarioOfRun, stateAt, useCatalog, useEntries, useResource, useSnapshots } from "../lib/api";
 import { useOperation } from "../lib/operation";
 import { openPeek, usePeek } from "../lib/peek";
 import { go, href } from "../lib/router";
@@ -253,10 +253,7 @@ function RunView({ run, live }: { run: RunDetail; live: boolean }) {
           )}
         </div>
 
-        {run.provenance?.adapter_kind === "historical_import" && (
-          <div className="banner notice"><Icon name="lock" /><span>Historical Arden session · Original elapsed time · Ungraded · World state unavailable</span></div>
-        )}
-        {!run.schema_current && run.provenance?.adapter_kind !== "historical_import" && (
+        {!run.schema_current && (
           <div className="banner notice">
             <Icon name="lock" />
             <span className="truncate" title={run.schema_error ?? undefined}>
@@ -422,6 +419,7 @@ function RunView({ run, live }: { run: RunDetail; live: boolean }) {
             ))}
           </section>
         </div>
+        <EvidencePane runId={run.id} />
       </div>
       {current && shown && (
         <aside className="peek" aria-label={`${current.id} at ${clock(t)}`}>
@@ -454,6 +452,50 @@ function RunView({ run, live }: { run: RunDetail; live: boolean }) {
         </aside>
       )}
     </div>
+  );
+}
+
+function EvidencePane({ runId }: { runId: string }) {
+  const { data } = useResource<EvidenceList>(evidenceListPath(runId));
+  const [selected, setSelected] = useState<string | null>(null);
+  const files = data?.files ?? [];
+  const active = selected && files.some((f) => f.name === selected) ? selected : null;
+  const content = useResource<EvidenceContent>(active ? evidenceFilePath(runId, active) : null);
+
+  if (files.length === 0) return null;
+  return (
+    <section className="pane evidence-pane mt-3">
+      <div className="flex items-center gap-2 mb-2 flex-wrap">
+        <h2 className="pane-title m-0">Native evidence</h2>
+        {files.map((file) => (
+          <Button
+            key={file.name}
+            variant={active === file.name ? "secondary" : "outline"}
+            size="xs"
+            aria-pressed={active === file.name}
+            onClick={() => setSelected(active === file.name ? null : file.name)}
+          >
+            <Icon name="local" size={12} />
+            <span className="mono">{file.name}</span>
+          </Button>
+        ))}
+      </div>
+      {active && (
+        <div className="evidence-body">
+          {content.loading && <p className="empty">Loading {active}…</p>}
+          {content.data && (
+            <>
+              {content.data.truncated && (
+                <p className="text-xs text-muted-foreground mb-1">
+                  Showing first {(content.data.content.length / 1024).toFixed(0)} KB of {(content.data.size / 1024).toFixed(0)} KB.
+                </p>
+              )}
+              <pre className="json small max-h-80 overflow-auto">{content.data.content}</pre>
+            </>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 

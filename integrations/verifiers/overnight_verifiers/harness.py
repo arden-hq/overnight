@@ -1,8 +1,9 @@
 import asyncio
+import atexit
 import contextlib
 import json
 import os
-import signal
+import shutil
 import tempfile
 from collections.abc import Generator
 from contextvars import ContextVar
@@ -11,20 +12,26 @@ from pathlib import Path
 from typing import Any
 
 import verifiers.v1 as vf
+from overnight_rollout_client import (
+    build_worker_command,
+    has_persona,
+    host_bind_address,
+    interrupt_then_kill_group_async,
+    overnight_python,
+    parse_rollout_result,
+)
 from pydantic import Field
 
 from overnight_verifiers.forwarder import PolicyForwarder
 from overnight_verifiers.taskset import (
+    SETUP_TIMEOUT_FLAG,
     UNANSWERED_WHEN_CANCELLED,
     OvernightError,
     engine_fault,
-    has_persona,
-    overnight_python,
 )
 
 POLICY_KEY = "OVERNIGHT_POLICY_KEY"
 OPERATOR_KEY = "OVERNIGHT_OPERATOR_KEY"
-INTERRUPT_GRACE_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
@@ -75,7 +82,10 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
             if config.agent is not None
             else None
         )
+        self._owns_root = config.root is None
         self._root = config.root or Path(tempfile.mkdtemp(prefix="overnight-verifiers-"))
+        if self._owns_root and not config.keep:
+            atexit.register(shutil.rmtree, self._root, True)
 
     async def session(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data, **kwargs):
         sessions = _SESSIONS_BY_ROLE.get(None)
@@ -102,7 +112,19 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
         if has_persona(scenario):
             if operator is None:
                 raise OvernightError("a persona case needs the env's operator session")
+            op_defaults: dict[str, Any] = {
+                "input_usd_per_million": 0.0,
+                "output_usd_per_million": 0.0,
+                "max_cost_usd": 0.0,
+            }
+            if (
+                "input_usd_per_million" in self.config.operator_model
+                or "output_usd_per_million" in self.config.operator_model
+                or "max_cost_usd" in self.config.operator_model
+            ):
+                op_defaults = {}
             request["operator_model"] = {
+                **op_defaults,
                 **self.config.operator_model,
                 "provider": {"base_url": operator.endpoint, "api_key_env": OPERATOR_KEY},
                 "model": operator.model,
@@ -120,7 +142,10 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
                 "set OVERNIGHT_PYTHON or harness.python to Overnight's interpreter"
             )
         operator = _SESSIONS_BY_ROLE.get({}).get("operator")
-        forwarder = PolicyForwarder(endpoint)
+        bind_host = host_bind_address(
+            contained=isinstance(self._agent, dict) and "container" in self._agent
+        )
+        forwarder = PolicyForwarder(endpoint, bind_host=bind_host)
         async with forwarder.serving() as forwarded:
             policy = Connection(forwarded, secret, ctx.model)
             request = self._request(trace.id, data.scenario, policy, operator)
@@ -134,11 +159,7 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
             raise OvernightError(
                 f"the episode ended with {unanswered} policy call(s) the harness got no answer to"
             )
-        if "error" in result:
-            raise OvernightError(f"Overnight refused the episode: {result['error']}")
-        failure = result["failure"]
-        if failure is not None and failure["kind"] == "infrastructure":
-            raise OvernightError(f"Overnight infrastructure failure: {failure}")
+        outcome = parse_rollout_result(result, OvernightError)
         fault = engine_fault(trace)
         if fault is not None:
             raise OvernightError(f"the model engine failed under the policy: {fault}")
@@ -146,8 +167,10 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
             "episode": result["id"],
             "scenario_id": result["scenario_id"],
             "verdict": result["verdict"],
+            "disposition": outcome.disposition,
             "score": result["score"],
-            "failure": failure,
+            "reward": outcome.reward,
+            "failure": result["failure"],
             "policy_model": result["policy_model"],
             "usage": result["usage"],
             "operator_usage": result["operator_usage"],
@@ -162,32 +185,29 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
         trace: vf.Trace,
         forwarder: PolicyForwarder,
     ) -> dict[str, Any]:
-        command = [
+        command = build_worker_command(
             self.config.python,
-            "-m",
-            "overnight.adapters.rollout",
-            "--root",
-            str(self._root),
-            "--clean-env",
-        ]
-        for name in kept_in_clean_env:
-            command += ["--pass-env", name]
-        if self.config.keep:
-            command.append("--keep")
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=environ,
-            start_new_session=True,
+            self._root,
+            pass_env=kept_in_clean_env,
+            keep=self.config.keep,
         )
+        process: asyncio.subprocess.Process | None = None
         try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=environ,
+                start_new_session=True,
+            )
             stdout, stderr = await process.communicate(line.encode() + b"\n")
         except BaseException:
-            unanswered_before_stop = forwarder.unanswered
-            trace.info[UNANSWERED_WHEN_CANCELLED] = unanswered_before_stop
-            await asyncio.shield(_interrupt_then_kill_group(process))
+            if process is None:
+                trace.info[SETUP_TIMEOUT_FLAG] = True
+            else:
+                trace.info[UNANSWERED_WHEN_CANCELLED] = forwarder.unanswered
+                await asyncio.shield(interrupt_then_kill_group_async(process))
             raise
         response = stdout.strip().rsplit(b"\n", 1)[-1]
         if process.returncode != 0 or not response:
@@ -196,16 +216,3 @@ class OvernightHarness(vf.Harness[OvernightHarnessConfig]):
                 f"Overnight's rollout worker exited {process.returncode}: {detail}"
             )
         return json.loads(response)
-
-
-async def _interrupt_then_kill_group(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        process.send_signal(signal.SIGINT)
-    try:
-        await asyncio.wait_for(process.wait(), INTERRUPT_GRACE_SECONDS)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        await process.wait()

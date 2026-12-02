@@ -4,8 +4,17 @@ from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, ConfigDict, Field, JsonValue, model_validator
 
-from overnight.domain.contracts import Contract, JsonObject, Names, SortedNames, TrimmedText
-from overnight.domain.models import Actor, Context, json_equal
+from overnight.domain.contracts import (
+    AccessDenied,
+    Contract,
+    JsonObject,
+    Names,
+    Nonnegative,
+    OperationFailed,
+    SortedNames,
+    TrimmedText,
+)
+from overnight.domain.models import Actor, Context, json_equal, json_matches
 from overnight.domain.values import instant
 from overnight.domain.vocabulary import NotificationKind
 from overnight.services.common import find_row, next_id, validate_participants
@@ -103,7 +112,7 @@ class Collection(State):
             rule = self.fields.get(name)
             problem = None if rule is None else rule.problem(name, value)
             if problem is not None:
-                raise ValueError(problem)
+                raise OperationFailed(problem)
 
 
 class RecordsState(State):
@@ -112,19 +121,29 @@ class RecordsState(State):
 
 class RecordList(Parameters):
     collection: TrimmedText
+    filter: JsonObject | None = None
 
 
-class RecordGet(RecordList):
+class RecordGet(Parameters):
+    collection: TrimmedText
     id: TrimmedText
 
 
-class RecordAdd(RecordList):
+class RecordAdd(Parameters):
+    collection: TrimmedText
     fields: RecordFields
     visible_to: SortedNames = Field(default_factory=list)
 
 
-class RecordUpdate(RecordGet):
+class RecordUpdate(Parameters):
+    collection: TrimmedText
+    id: TrimmedText
     fields: RecordFields
+    expected_version: Nonnegative | None = None
+
+
+class CollectionDescribe(Parameters):
+    collection: TrimmedText
 
 
 def _record_visible(row: Record, actor_id: str) -> bool:
@@ -138,6 +157,7 @@ class Records(Service[RecordsState]):
             [
                 OperationSpec(RecordList, self.list_records, read_only=True),
                 OperationSpec(RecordGet, self.get_record, read_only=True),
+                OperationSpec(CollectionDescribe, self.describe_collection, read_only=True),
                 OperationSpec(RecordAdd, self.add_record),
                 OperationSpec(RecordUpdate, self.update_record),
                 OperationSpec(RecordGet, self.delete_record),
@@ -163,7 +183,7 @@ class Records(Service[RecordsState]):
 
     def _named_collection(self, state: RecordsState, name: str) -> Collection:
         if name not in state.collections:
-            raise ValueError(f"Unknown collection: {name}")
+            raise OperationFailed(f"Unknown collection: {name}")
         return state.collections[name]
 
     def _owned_record(self, collection: Collection, record_id: str, actor_id: str) -> Record:
@@ -174,7 +194,7 @@ class Records(Service[RecordsState]):
         )
 
     def list_records(self, state: RecordsState, args: RecordList, context: Context) -> JsonObject:
-        """List visible records in a named collection."""
+        """List visible records in a named collection, optionally filtered by matching fields."""
         collection = self._named_collection(state, args.collection)
         return {
             "collection": args.collection,
@@ -183,7 +203,24 @@ class Records(Service[RecordsState]):
                 row.view_object()
                 for row in collection.records
                 if _record_visible(row, context.actor.id)
+                and (args.filter is None or json_matches(row.view_object(), args.filter))
             ],
+        }
+
+    def describe_collection(
+        self, state: RecordsState, args: CollectionDescribe, context: Context
+    ) -> JsonObject:
+        """Describe a collection's allowed operations, required fields, and field rules."""
+        collection = self._named_collection(state, args.collection)
+        return {
+            "collection": args.collection,
+            "add": collection.add.model_dump(mode="json") if collection.add is not None else None,
+            "update": collection.update,
+            "delete": collection.delete,
+            "fields": {
+                name: rule.model_dump(mode="json", exclude_none=True)
+                for name, rule in collection.fields.items()
+            },
         }
 
     def get_record(self, state: RecordsState, args: RecordGet, context: Context) -> JsonObject:
@@ -200,12 +237,12 @@ class Records(Service[RecordsState]):
         """Add a record where the collection allows additions."""
         collection = self._named_collection(state, args.collection)
         if collection.add is None:
-            raise PermissionError("Collection does not allow additions")
+            raise AccessDenied("Collection does not allow additions")
         _validate_record_fields(args.fields)
         validate_participants(args.visible_to, context.actors, "visible_to")
         row = Record.model_validate(
             {
-                "id": next_id(args.collection, collection.records),
+                "id": next_id(args.collection, collection.records, context.reserved_ids),
                 "owner_id": context.actor.id,
                 "visible_to": args.visible_to,
                 **args.fields,
@@ -213,7 +250,7 @@ class Records(Service[RecordsState]):
         )
         for field in collection.add.required:
             if row.custom_fields.get(field) in (None, ""):
-                raise ValueError(f"Missing required field: {field}")
+                raise OperationFailed(f"Missing required field: {field}")
         collection.check(row)
         collection.records = [*collection.records, row]
         _notify_viewers(args.collection, row, "added", context)
@@ -222,13 +259,18 @@ class Records(Service[RecordsState]):
     def update_record(
         self, state: RecordsState, args: RecordUpdate, context: Context
     ) -> JsonObject:
-        """Update an owned record where changes are allowed."""
+        """Update an owned record where changes are allowed, with optional optimistic locking."""
         collection = self._named_collection(state, args.collection)
         if not collection.update:
-            raise PermissionError("Collection does not allow this change")
+            raise AccessDenied("Collection does not allow this change")
         row = self._owned_record(collection, args.id, context.actor.id)
+        current = row.view_object()
+        next_ver = _checked_next_version(current.get("version"), args.expected_version, args.fields)
         _validate_record_fields(args.fields)
-        updated = Record.model_validate({**row.view_object(), **args.fields})
+        merged = {**current, **args.fields}
+        if next_ver is not None:
+            merged["version"] = next_ver
+        updated = Record.model_validate(merged)
         collection.check(updated)
         collection.records = [updated if item.id == row.id else item for item in collection.records]
         _notify_viewers(args.collection, updated, "updated", context)
@@ -238,7 +280,7 @@ class Records(Service[RecordsState]):
         """Delete an owned record where deletion is allowed."""
         collection = self._named_collection(state, args.collection)
         if not collection.delete:
-            raise PermissionError("Collection does not allow this change")
+            raise AccessDenied("Collection does not allow this change")
         row = self._owned_record(collection, args.id, context.actor.id)
         collection.records = [item for item in collection.records if item.id != row.id]
         _notify_viewers(args.collection, row, "deleted", context)
@@ -259,4 +301,15 @@ RESERVED_FIELDS = frozenset({"id", "owner_id", "visible_to"})
 
 def _validate_record_fields(fields: JsonObject) -> None:
     if fields.keys() & RESERVED_FIELDS:
-        raise ValueError("fields cannot set identity or visibility")
+        raise OperationFailed("fields cannot set identity or visibility")
+
+
+def _checked_next_version(
+    current: JsonValue, expected: int | None, fields: JsonObject
+) -> int | None:
+    version = current if type(current) is int else None
+    if expected is not None and version != expected:
+        raise OperationFailed(f"Version conflict: expected {expected}, found {current}")
+    if (version is not None or expected is not None) and "version" in fields:
+        raise OperationFailed("Field version is managed by the server")
+    return None if version is None else version + 1

@@ -66,7 +66,7 @@ def test_mail_bulk_delete_is_atomic_and_recipient_scoped() -> None:
     baseline = deepcopy(state)
     session = bind("mail", state)
     before = session.snapshot()
-    with pytest.raises(ValueError, match="Unknown inbox mail"):
+    with pytest.raises(ValueError, match="Unknown mail"):
         session.prepare(
             invocation("agent", "delete_messages", {"ids": ["a", "missing"]}),
             context("agent"),

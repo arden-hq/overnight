@@ -115,9 +115,13 @@ async def relayed_client(
     route = endpoint(provider)
     key = api_key(route)
     os.environ.pop(route.api_key_env, None)
-    async with httpx.AsyncClient(timeout=120) as http:
+    async with httpx.AsyncClient(timeout=budget.request_timeout_seconds) as http:
         relay = ProviderRelay(budget, provider, model, key, http, record, capture=run_capture())
-        timeout = 120 if relay.capture is None else budget.capture_timeout_seconds + 30
+        timeout = (
+            budget.request_timeout_seconds
+            if relay.capture is None
+            else budget.capture_timeout_seconds + 30
+        )
         async with serve_http(relay.app) as url:
             try:
                 async with AsyncOpenAI(
@@ -196,12 +200,12 @@ def write_provenance(
 )
 @click.option("--api-key-env", help="The variable holding the --base-url endpoint's key.")
 @click.option("--evidence", type=click.Path(path_type=Path), required=True)
-@click.option("--max-tokens", type=click.IntRange(1, 4096), default=4096)
-@click.option("--max-cost", type=click.FloatRange(min=0, max=5, min_open=True), default=5)
-@click.option("--input-usd-per-million", type=click.FloatRange(min=0, min_open=True))
-@click.option("--output-usd-per-million", type=click.FloatRange(min=0, min_open=True))
+@click.option("--max-tokens", type=click.IntRange(1, 32768), default=4096)
+@click.option("--max-cost", type=click.FloatRange(min=0, max=50), default=5)
+@click.option("--input-usd-per-million", type=click.FloatRange(min=0))
+@click.option("--output-usd-per-million", type=click.FloatRange(min=0))
 @click.option("--native-config", type=click.Path(exists=True, path_type=Path))
-@click.option("--max-requests", type=click.IntRange(1, 40), default=12)
+@click.option("--max-requests", type=click.IntRange(1, 200), default=12)
 @click.option("--max-request-bytes", type=click.IntRange(1024, 1048576), default=262144)
 def run(
     model: str,

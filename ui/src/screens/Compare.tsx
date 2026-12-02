@@ -11,7 +11,7 @@ import { LAYERS, STATUS_WORD } from "../lib/verdict";
 import type { Chip, RowDef } from "../types";
 import { Picker } from "../components/Picker";
 import { StatusBadge, StatusWord } from "../components/Status";
-import { GUTTER, RULER, Timeline } from "../components/Timeline";
+import { readTimelineGutter, RULER, Timeline } from "../components/Timeline";
 import { ToolCall } from "../components/ToolCall";
 import { Unavailable } from "../components/Unavailable";
 
@@ -87,7 +87,7 @@ function CompareView({ a, b, diff }: { a: RunDetail; b: RunDetail; diff: RunComp
     const c = chip.getBoundingClientRect();
     const s = scroller.getBoundingClientRect();
     const top = s.top + RULER;
-    const left = s.left + GUTTER;
+    const left = s.left + readTimelineGutter(scroller);
     if (c.bottom > s.bottom) scroller.scrollTop += c.bottom - s.bottom + 12;
     else if (c.top < top) scroller.scrollTop -= top - c.top + 12;
     if (c.right > s.right) scroller.scrollLeft += c.right - s.right + 24;

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from overnight.domain.contracts import CountCheck, Scenario
 from overnight.domain.models import json_equal, json_matches
 from overnight.domain.values import JsonObject, at_path
+from overnight.domain.vocabulary import Verdict
 from overnight.execution.evaluation import (
     NOT_EFFECTS,
     committed_trace,
@@ -75,7 +76,7 @@ class TaskView(ApiModel):
     chat_id: str | None
     message: str | None
     status: str | None
-    verdict: str | None
+    verdict: Verdict | None
     completed_at: int | None
     steps: int | None
     checks: list[CheckView]
@@ -127,7 +128,7 @@ class RunDetail(ApiModel):
     scenario_id: str | None
     schema_current: bool
     schema_error: str | None
-    verdict: str | None
+    verdict: Verdict | None
     run_status: str | None
     failure: RunFailure | None
     rejected_actions: int
@@ -188,6 +189,15 @@ def _str(value: JsonValue | object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def parse_verdict(value: JsonValue | object) -> Verdict | None:
+    if isinstance(value, str):
+        try:
+            return Verdict(value)
+        except ValueError:
+            return None
+    return None
+
+
 def _int(value: JsonValue | object) -> int | None:
     return value if type(value) is int else None
 
@@ -234,7 +244,9 @@ def render_predicate(layer: Layer, check: JsonObject) -> str:
         return "no trace entry with " + ", ".join(_flatten(_obj(check.get("match"))))
     if layer == "claims":
         required = render_predicate("outcome", _obj(check.get("requires")))
-        return f"a report matching {check.get('pattern')} needs {required}"
+        negated = _str(check.get("not_pattern"))
+        extra = f" (excluding {negated})" if negated else ""
+        return f"a report matching {check.get('pattern')}{extra} needs {required}"
     path = render_path(check.get("path"))
     op = check.get("op")
     if op == "eq":
@@ -257,6 +269,8 @@ def render_predicate(layer: Layer, check: JsonObject) -> str:
     else:
         body = json.dumps(check, sort_keys=True, ensure_ascii=False)
     source = _str(check.get("source")) or "state"
+    if (start := _int(check.get("after"))) is not None:
+        body += f" from world time {start}"
     if (deadline := _int(check.get("by"))) is not None:
         body += f" by world time {deadline}"
     return body if source == "state" else f"{source.replace('_', ' ')}: {body}"
@@ -267,6 +281,7 @@ class _TraceIndex:
     entries: tuple[tuple[int, JsonObject], ...]
     line_by_sequence: Mapping[int, int]
     last_state_change: Mapping[str, int]
+    state_changes: Mapping[str, tuple[tuple[int, int], ...]]
     lines_by_invocation: Mapping[str, tuple[int, ...]]
 
     @classmethod
@@ -274,15 +289,19 @@ class _TraceIndex:
         entries = tuple((line, row) for line, row in trace if isinstance(row, dict))
         by_sequence: dict[int, int] = {}
         last_change: dict[str, int] = {}
+        state_changes: dict[str, list[tuple[int, int]]] = {}
         by_invocation: dict[str, list[int]] = {}
         for line, row in entries:
-            if (sequence := _int(row.get("sequence"))) is not None:
+            sequence = _int(row.get("sequence"))
+            if sequence is not None:
                 by_sequence.setdefault(sequence, line)
             kind = _str(row.get("kind"))
             if kind == "state_change" and (
                 service := _str(_obj(row.get("payload")).get("service_id"))
             ):
                 last_change[service] = line
+                if sequence is not None:
+                    state_changes.setdefault(service, []).append((sequence, line))
             invocation = _str(row.get("invocation_id"))
             if invocation is not None and kind not in NOT_EFFECTS:
                 by_invocation.setdefault(invocation, []).append(line)
@@ -290,14 +309,18 @@ class _TraceIndex:
             entries,
             by_sequence,
             last_change,
+            {key: tuple(value) for key, value in state_changes.items()},
             {key: tuple(value) for key, value in by_invocation.items()},
         )
 
 
 def _matches_value(check: JsonObject, evidence: JsonValue) -> bool:
+    time = _int(_obj(evidence).get("time"))
     if (deadline := _int(check.get("by"))) is not None:
-        time = _int(_obj(evidence).get("time"))
         if time is None or time > deadline:
+            return False
+    if (start := _int(check.get("after"))) is not None:
+        if time is None or time < start:
             return False
     try:
         value = at_path(
@@ -309,8 +332,14 @@ def _matches_value(check: JsonObject, evidence: JsonValue) -> bool:
     return op not in {"eq", "match"} or holds(str(op), value, check.get("value"))
 
 
-def _state_lines(path: list[JsonValue], index: _TraceIndex) -> list[int]:
+def _state_lines(
+    path: list[JsonValue], index: _TraceIndex, *, max_sequence: int | None = None
+) -> list[int]:
     if len(path) >= 2 and path[0] == "services" and isinstance(path[1], str):
+        if max_sequence is not None:
+            changes = index.state_changes.get(path[1], ())
+            eligible = [line for seq, line in changes if seq <= max_sequence]
+            return [eligible[-1]] if eligible else []
         line = index.last_state_change.get(path[1])
         return [line] if line is not None else []
     if len(path) >= 2 and path[0] == "results" and isinstance(path[1], str):
@@ -321,6 +350,26 @@ def _state_lines(path: list[JsonValue], index: _TraceIndex) -> list[int]:
 type _EvidenceRows = Sequence[tuple[int, JsonObject]]
 
 
+def _witness_lines(witnesses: JsonValue, index: _TraceIndex) -> list[int] | None:
+    if not isinstance(witnesses, list):
+        return None
+    sequences = [_int(seq) for seq in witnesses]
+    return sorted(
+        {
+            index.line_by_sequence[seq]
+            for seq in sequences
+            if seq is not None and seq in index.line_by_sequence
+        }
+    )
+
+
+_WITNESS_KEYS: Mapping[Layer, str] = {
+    "outcome": "outcome_witnesses",
+    "collateral": "collateral_witnesses",
+    "claims": "claim_witnesses",
+}
+
+
 def _check_lines(
     layer: Layer,
     check: JsonObject,
@@ -328,6 +377,9 @@ def _check_lines(
     index: _TraceIndex,
     trace: _EvidenceRows,
     reports: _EvidenceRows,
+    *,
+    witnesses: JsonValue = None,
+    max_sequence: int | None = None,
 ) -> list[int]:
     if layer == "forbidden":
         sequences = [_int(sequence) for sequence in _list(passed)]
@@ -338,13 +390,21 @@ def _check_lines(
                 if s is not None and s in index.line_by_sequence
             }
         )
+    if (resolved_witnesses := _witness_lines(witnesses, index)) is not None:
+        return resolved_witnesses
     if layer == "claims":
         return [line for line, _ in reports] + _check_lines(
-            "outcome", _obj(check.get("requires")), passed, index, trace, reports
+            "outcome",
+            _obj(check.get("requires")),
+            passed,
+            index,
+            trace,
+            reports,
+            max_sequence=max_sequence,
         )
     source = _str(check.get("source")) or "state"
     if source == "state":
-        return _state_lines(_list(check.get("path")), index)
+        return _state_lines(_list(check.get("path")), index, max_sequence=max_sequence)
     rows = reports if source == "agent_report" else trace
     if check.get("op") == "count":
         try:
@@ -376,20 +436,28 @@ def check_views(
     views: list[CheckView] = []
     trace: _EvidenceRows = []
     reports: _EvidenceRows = []
+    max_sequence: int | None = None
     if index is not None:
         scoped = [
             (line, row)
             for line, row in index.entries
             if task_id is None or row.get("task_id") == task_id
         ]
+        if task_id is not None:
+            seqs = [seq for _, row in scoped if (seq := _int(row.get("sequence"))) is not None]
+            max_sequence = max(seqs) if seqs else None
         lines = {id(row): line for line, row in scoped}
         trace = [(lines[id(row)], row) for row in committed_trace([row for _, row in scoped])]
         reports = [(line, report) for line, row in scoped if (report := report_evidence(row))]
+    verdict_obj = _obj(verdict)
     for layer, check_key, verdict_key in LAYERS:
-        results = _list(_obj(verdict).get(verdict_key))
+        results = _list(verdict_obj.get(verdict_key))
+        witness_key = _WITNESS_KEYS.get(layer)
+        witness_list = _list(verdict_obj.get(witness_key)) if witness_key else []
         for position, raw in enumerate(_list(_obj(checks).get(check_key))):
             check = _obj(raw)
             result = results[position] if position < len(results) else None
+            witness = witness_list[position] if position < len(witness_list) else None
             predicate = render_predicate(layer, check)
             label = _str(check.get("label"))
             views.append(
@@ -404,7 +472,18 @@ def check_views(
                     or ("trace" if layer == "forbidden" else "state"),
                     passed=_passed(layer, result) if verdict is not None else None,
                     evidence_lines=(
-                        _check_lines(layer, check, result, index, trace, reports) if index else []
+                        _check_lines(
+                            layer,
+                            check,
+                            result,
+                            index,
+                            trace,
+                            reports,
+                            witnesses=witness,
+                            max_sequence=max_sequence,
+                        )
+                        if index
+                        else []
                     ),
                 )
             )
@@ -427,7 +506,7 @@ def _task_views(scenario: JsonObject, outcomes: JsonValue, index: _TraceIndex) -
                 chat_id=_str(task.get("chat_id")),
                 message=_str(task.get("message")),
                 status=_str(outcome.get("status")) if outcome else None,
-                verdict=_str(_obj(verdict).get("verdict")),
+                verdict=parse_verdict(_obj(verdict).get("verdict")),
                 completed_at=_int(outcome.get("completed_at")) if outcome else None,
                 steps=_int(outcome.get("steps")) if outcome else None,
                 checks=check_views(task.get("checks"), verdict, index, task_id=task_id),
@@ -599,7 +678,7 @@ def build_run_detail(run_id: str, artifacts: RunArtifacts) -> RunDetail:
         scenario_id=_str(scenario.get("id")),
         schema_current=schema_current,
         schema_error=schema_error,
-        verdict=_str(verdict.get("verdict")) if verdict else None,
+        verdict=parse_verdict(verdict.get("verdict")) if verdict else None,
         run_status=_str(verdict.get("run_status")) if verdict else None,
         failure=_failure(verdict),
         rejected_actions=_int(verdict.get("rejected_actions")) or 0 if verdict else 0,

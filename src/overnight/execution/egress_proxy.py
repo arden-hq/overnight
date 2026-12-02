@@ -111,7 +111,26 @@ async def _forward(
     await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
 
 
-async def serve(port: int, hosts: frozenset[str], policy: tuple[str, int] | None = None) -> None:
+def _resolve_bind_host(bind_host: str | None, bind_alias: str | None) -> str:
+    if bind_host is not None:
+        return bind_host
+    if bind_alias is not None:
+        try:
+            return socket.gethostbyname(bind_alias)
+        except OSError as error:
+            raise RuntimeError(
+                f"policy bind alias {bind_alias!r} could not be resolved: {error}"
+            ) from error
+    return "0.0.0.0"
+
+
+async def serve(
+    port: int,
+    hosts: frozenset[str],
+    policy: tuple[str, int] | None = None,
+    *,
+    policy_bind: str = "0.0.0.0",
+) -> None:
     server = await asyncio.start_server(
         lambda reader, writer: _serve(hosts, reader, writer),
         host="0.0.0.0",
@@ -123,7 +142,7 @@ async def serve(port: int, hosts: frozenset[str], policy: tuple[str, int] | None
         servers.append(
             await asyncio.start_server(
                 lambda reader, writer: _forward(policy, reader, writer),
-                host="0.0.0.0",
+                host=policy_bind,
                 port=POLICY_LISTEN_PORT,
             )
         )
@@ -136,9 +155,20 @@ def main() -> None:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--allow", action="append", default=[])
     parser.add_argument("--policy-port", type=int)
+    parser.add_argument("--policy-host", default=POLICY_HOST)
+    parser.add_argument("--policy-bind")
+    parser.add_argument("--policy-bind-alias")
     options = parser.parse_args()
-    policy = None if options.policy_port is None else (POLICY_HOST, options.policy_port)
-    asyncio.run(serve(options.port, frozenset(host.lower() for host in options.allow), policy))
+    policy = None if options.policy_port is None else (options.policy_host, options.policy_port)
+    policy_bind = _resolve_bind_host(options.policy_bind, options.policy_bind_alias)
+    asyncio.run(
+        serve(
+            options.port,
+            frozenset(host.lower() for host in options.allow),
+            policy,
+            policy_bind=policy_bind,
+        )
+    )
 
 
 if __name__ == "__main__":

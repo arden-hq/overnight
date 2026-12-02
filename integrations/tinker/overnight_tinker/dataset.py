@@ -1,5 +1,6 @@
 import json
 import os
+import random
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -14,9 +15,18 @@ class OvernightDataset(RLDataset):
     """Batches of `groups_per_batch` cases, one group of `group_size` episodes per case."""
 
     def __init__(
-        self, config: EpisodeConfig, cases: list[Case], group_size: int, groups_per_batch: int
+        self,
+        config: EpisodeConfig,
+        cases: list[Case],
+        group_size: int,
+        groups_per_batch: int,
+        *,
+        shuffle_seed: int | None = None,
     ) -> None:
-        self.builders = [OvernightEnvGroupBuilder(config, case, group_size) for case in cases]
+        ordered = list(cases)
+        if shuffle_seed is not None:
+            random.Random(shuffle_seed).shuffle(ordered)
+        self.builders = [OvernightEnvGroupBuilder(config, case, group_size) for case in ordered]
         self.groups_per_batch = groups_per_batch
 
     def __len__(self) -> int:
@@ -37,7 +47,7 @@ def _json(path: str) -> dict:
 @chz.chz
 class OvernightDatasetBuilder(RLDatasetBuilder):
     family: str
-    """A folder written by `overnight generate ... --out DIR` (it holds `family.json`)."""
+    """A folder (or comma-separated folders) written by `overnight generate ... --out DIR`."""
     operator_model: str
     """A JSON Overnight operator model (`provider: {base_url, api_key_env}`, `model`, bounds) that
     answers persona cases. Required: the trained policy never plays the operator."""
@@ -45,6 +55,8 @@ class OvernightDatasetBuilder(RLDatasetBuilder):
     agent: str | None = None
     """A JSON Overnight agent document that names `{policy.base_url}`, `{policy.api_key_env}`
     and `{policy.model}`. None keeps each case's own agent, which calls no model."""
+    eval_family: str | None = None
+    """Optional held-out evaluation family folder returned as the second dataset."""
     held_out: tuple[str, ...] = ()
     """Hand-written scenario and suite folders the family must not overlap. Default: the
     repository's `examples`, as `overnight.families.split` defaults."""
@@ -52,6 +64,7 @@ class OvernightDatasetBuilder(RLDatasetBuilder):
     renderer_name: str | None = None
     group_size: int = 4
     groups_per_batch: int = 8
+    shuffle_seed: int | None = None
     root: str | None = None
     keep: bool = False
     pass_env: tuple[str, ...] = ()
@@ -75,8 +88,23 @@ class OvernightDatasetBuilder(RLDatasetBuilder):
         require_operator_key(config)
         return config
 
-    async def __call__(self) -> tuple[OvernightDataset, None]:
+    async def __call__(self) -> tuple[OvernightDataset, OvernightDataset | None]:
         config = self.episode_config()
         held_out = [Path(folder) for folder in self.held_out]
-        cases = family_cases(self.python, Path(self.family), held_out)
-        return OvernightDataset(config, cases, self.group_size, self.groups_per_batch), None
+        train_folders = [Path(part.strip()) for part in self.family.split(",") if part.strip()]
+        cases = family_cases(self.python, train_folders, held_out)
+        train_ds = OvernightDataset(
+            config,
+            cases,
+            self.group_size,
+            self.groups_per_batch,
+            shuffle_seed=self.shuffle_seed,
+        )
+        eval_ds: OvernightDataset | None = None
+        if self.eval_family is not None:
+            eval_folders = [
+                Path(part.strip()) for part in self.eval_family.split(",") if part.strip()
+            ]
+            eval_cases = family_cases(self.python, eval_folders, held_out)
+            eval_ds = OvernightDataset(config, eval_cases, 1, max(1, self.groups_per_batch))
+        return train_ds, eval_ds

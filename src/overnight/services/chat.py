@@ -3,7 +3,7 @@ from typing import Self
 
 from pydantic import Field, JsonValue, model_validator
 
-from overnight.domain.contracts import JsonObject, NonemptySortedNames, TrimmedText
+from overnight.domain.contracts import JsonObject, NonemptySortedNames, OperationFailed, TrimmedText
 from overnight.domain.models import Actor, Context
 from overnight.domain.vocabulary import NotificationKind
 from overnight.services.common import find_row, next_id, validate_participants
@@ -91,7 +91,10 @@ class Chat(Service[ChatState]):
     def _create_message(self, state: ChatState, body: str, context: Context) -> ChatMessage:
         messages = [message for row in state.conversations for message in row.messages]
         return ChatMessage(
-            id=next_id("msg", messages), sender=context.actor.id, body=body, date=context.now
+            id=next_id("msg", messages, context.reserved_ids),
+            sender=context.actor.id,
+            body=body,
+            date=context.now,
         )
 
     def list_conversations(
@@ -131,10 +134,10 @@ class Chat(Service[ChatState]):
         """Start a conversation with known world actors."""
         validate_participants(args.participants, context.actors, "participants")
         if context.actor.id in args.participants:
-            raise ValueError("Do not repeat the sender in participants")
+            raise OperationFailed("Do not repeat the sender in participants")
         message = self._create_message(state, args.body, context)
         row = Conversation(
-            id=next_id("conversation", state.conversations),
+            id=next_id("conversation", state.conversations, context.reserved_ids),
             participants=[context.actor.id, *args.participants],
             messages=[message],
         )

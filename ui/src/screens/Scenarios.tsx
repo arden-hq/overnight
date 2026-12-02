@@ -82,17 +82,6 @@ export function Scenarios({ view }: { view: ScenarioView }) {
         </InputGroup>
         <FilterMenu groups={groups} value={filter} onChange={setFilter} />
       </div>
-      {runs.some((run) => run.adapter_kind === "historical_import") && (
-        <div className="p-4 border-b border-border">
-          <h2 className="font-medium">Your real research runs</h2>
-          <p className="text-sm text-muted-foreground">Historical Arden sessions. Original messages and tool evidence; ungraded.</p>
-          <div className="flex flex-wrap gap-4 mt-2">
-            {runs.filter((run) => run.adapter_kind === "historical_import").map((run) => (
-              <a key={run.id} className="link text-sm" href={href.run(run.id)}>{run.name.replaceAll("-", " ")}</a>
-            ))}
-          </div>
-        </div>
-      )}
       <div className="table-wrap">
         <Table className="scenarios-table table-fixed">
           <colgroup>

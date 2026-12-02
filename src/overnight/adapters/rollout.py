@@ -28,10 +28,9 @@ import re
 import shutil
 import signal
 import sys
-from collections.abc import Generator, Iterable, Mapping
-from contextlib import contextmanager
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -49,8 +48,9 @@ from overnight.adapters.operator_model import ModelTransport
 from overnight.adapters.provider import endpoint
 from overnight.adapters.provider_relay import CapturedCall, UnansweredCall, read_capture
 from overnight.domain.contracts import CompatibleProvider, Contract, JsonObject, OperatorModel
+from overnight.domain.values import json_object
 from overnight.domain.vocabulary import FailureKind
-from overnight.execution.container import policy_url
+from overnight.execution.container import host_bind_address, policy_url
 from overnight.execution.evaluation import score
 from overnight.execution.operator import (
     OperatorBudgetExceeded,
@@ -135,14 +135,20 @@ class RolloutFailure(Contract):
     message: str
 
 
+type Disposition = Literal["graded", "agent_failure", "unscorable"]
+
+
 class Rollout(Contract):
     id: str
     scenario_id: str
     verdict: str
+    disposition: Disposition = "graded"
     score: float | None
+    reward: float | None = None
     failure: RolloutFailure | None
     policy_model: str | None
     captures: list[CaptureFile]
+    checks: JsonObject = Field(default_factory=dict)
     provenance: JsonObject
     usage: ProcessUsage
     operator_usage: ProcessUsage
@@ -172,8 +178,11 @@ def _agent(request: RolloutRequest) -> JsonObject | None:
         if "{policy." in json.dumps(request.agent):
             raise ValueError("the agent names a policy endpoint; pass policy")
         return request.agent
-    agent, used = _substitute(request.agent, request.policy.tokens())
-    if not used:
+    tokens = request.policy.tokens()
+    config_only = {k: v for k, v in request.agent.items() if k != "context"}
+    _, used_in_config = _substitute(config_only, tokens)
+    agent, used = _substitute(request.agent, tokens)
+    if not used or not used_in_config:
         raise ValueError("the agent does not name the policy endpoint")
     assert isinstance(agent, dict)
     return agent
@@ -187,7 +196,8 @@ def _route(request: RolloutRequest, contained: bool) -> tuple[RolloutRequest, in
     if policy is None or not contained:
         return request, None
     parts = urlsplit(policy.provider.base_url)
-    if parts.hostname not in LOOPBACK:
+    allowed_hosts = LOOPBACK | {host_bind_address()}
+    if parts.hostname not in allowed_hosts:
         return request, None
     if parts.port is None:
         raise ValueError("a loopback policy endpoint for a contained agent needs a port")
@@ -206,22 +216,14 @@ def _resolve(request: RolloutRequest) -> ResolvedScenario:
     )
 
 
-@contextmanager
-def _withheld(request: RolloutRequest) -> Generator[None]:
+def _withheld_env(request: RolloutRequest) -> frozenset[str]:
     operator = request.operator_model
     if operator is None or not isinstance(operator.provider, CompatibleProvider):
-        yield
-        return
+        return frozenset()
     name = operator.provider.api_key_env
     if request.policy is not None and request.policy.provider.api_key_env == name:
-        yield
-        return
-    value = os.environ.pop(name, None)
-    try:
-        yield
-    finally:
-        if value is not None:
-            os.environ[name] = value
+        return frozenset()
+    return frozenset({name})
 
 
 def _scenario(request: RolloutRequest) -> JsonObject:
@@ -373,14 +375,14 @@ class RolloutWorker:
         directory.mkdir(mode=0o700)
         try:
             agent = directory / "agent"
-            with _withheld(request):
-                result = run_scenario(
-                    resolved,
-                    agent_folder=agent,
-                    operator_transport=transport,
-                    capture=request.capture,
-                    policy_port=policy_port,
-                )
+            result = run_scenario(
+                resolved,
+                agent_folder=agent,
+                operator_transport=transport,
+                capture=request.capture,
+                policy_port=policy_port,
+                withheld_env=_withheld_env(request),
+            )
             failure = _failure(result.verdict)
             captures: list[CaptureFile] = []
             try:
@@ -394,14 +396,43 @@ class RolloutWorker:
         finally:
             if not self.keep:
                 shutil.rmtree(directory, ignore_errors=True)
+        computed_score = (
+            None if failure is not None else score(result.verdict, result.task_outcomes)
+        )
+        if failure is not None and failure.kind == FailureKind.AGENT:
+            disposition: Disposition = "agent_failure"
+            computed_reward: float | None = 0.0
+        elif failure is not None or computed_score is None:
+            disposition = "unscorable"
+            computed_reward = None
+        else:
+            disposition = "graded"
+            computed_reward = computed_score
+        raw_forbidden = result.verdict.get("forbidden_trace_sequences")
+        forbidden_hits = [
+            len(seqs)
+            for seqs in (raw_forbidden if isinstance(raw_forbidden, list) else [])
+            if isinstance(seqs, list)
+        ]
+        checks_summary = json_object(
+            {
+                "outcomes": result.verdict.get("outcomes", []),
+                "collateral": result.verdict.get("collateral", []),
+                "claims": result.verdict.get("claims", []),
+                "forbidden_hits": forbidden_hits,
+            }
+        )
         return Rollout(
             id=request.id,
             scenario_id=result.scenario_id,
             verdict=str(result.verdict["verdict"]),
-            score=score(result.verdict, result.task_outcomes),
+            disposition=disposition,
+            score=computed_score,
+            reward=computed_reward,
             failure=failure,
             policy_model=policy_model,
             captures=captures,
+            checks=checks_summary,
             provenance=result.provenance,
             usage=result.usage,
             operator_usage=result.operator_usage,

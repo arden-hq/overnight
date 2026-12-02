@@ -16,9 +16,11 @@ class CLIConfig:
     log_path: str
     model_name: str = "Qwen/Qwen3-8B"
     renderer_name: str | None = None
+    eval_family: str | None = None
     held_out: tuple[str, ...] = ()
     group_size: int = 4
     groups_per_batch: int = 8
+    shuffle_seed: int | None = None
     learning_rate: float = 1e-5
     lora_rank: int = 32
     max_tokens: int = 2048
@@ -41,9 +43,11 @@ def config(cli: CLIConfig) -> train.Config:
         operator_model=cli.operator_model,
         model_name=cli.model_name,
         renderer_name=cli.renderer_name,
+        eval_family=cli.eval_family,
         held_out=cli.held_out,
         group_size=cli.group_size,
         groups_per_batch=cli.groups_per_batch,
+        shuffle_seed=cli.shuffle_seed,
         rollout_timeout_seconds=cli.rollout_timeout_seconds,
         sampling_turn_timeout_seconds=cli.sampling_turn_timeout_seconds,
         pass_env=cli.pass_env,
@@ -61,7 +65,7 @@ def config(cli: CLIConfig) -> train.Config:
         lora_rank=cli.lora_rank,
         log_path=cli.log_path,
         save_every=cli.save_every,
-        eval_every=0,
+        eval_every=cli.save_every if cli.eval_family is not None else 0,
         wandb_project=cli.wandb_project,
         max_steps=cli.max_steps,
         # An episode Overnight could not grade raises; this drops it and keeps the group while

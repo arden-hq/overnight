@@ -24,7 +24,13 @@ interface Props {
   zoom?: ZoomControls;
 }
 
-export const GUTTER = 192;
+const DEFAULT_GUTTER = 192;
+export function readTimelineGutter(el?: Element | null): number {
+  if (typeof window === "undefined") return DEFAULT_GUTTER;
+  const raw = getComputedStyle(el ?? document.documentElement).getPropertyValue("--tl-gutter");
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_GUTTER;
+}
 export const RULER = 34;
 export const LAST_CHIP_ROOM = 164;
 const TRACK = 26;
@@ -92,19 +98,20 @@ export function Timeline(p: Props) {
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
+    const gutter = readTimelineGutter(el);
     const before = drawn.current;
     drawn.current = { scale, changes };
     if (changes !== before.changes) {
-      const px = zoomAnchorPx.current ?? (el.clientWidth - GUTTER) / 2;
+      const px = zoomAnchorPx.current ?? (el.clientWidth - gutter) / 2;
       zoomAnchorPx.current = null;
       el.scrollLeft = Math.max(0, scale.x(before.scale.t(el.scrollLeft + px)) - px);
       return;
     }
     if (p.playhead === undefined) return;
-    const x = GUTTER + scale.x(p.playhead);
-    const left = el.scrollLeft + GUTTER;
+    const x = gutter + scale.x(p.playhead);
+    const left = el.scrollLeft + gutter;
     const right = el.scrollLeft + el.clientWidth - 40;
-    if (x < left || x > right) el.scrollLeft = Math.max(0, x - GUTTER - (el.clientWidth - GUTTER) / 3);
+    if (x < left || x > right) el.scrollLeft = Math.max(0, x - gutter - (el.clientWidth - gutter) / 3);
   }, [p.playhead, scale, changes]);
 
   useEffect(() => {
@@ -113,7 +120,7 @@ export function Timeline(p: Props) {
     const wheel = (e: WheelEvent) => {
       if (!zoom || (!e.ctrlKey && !e.metaKey)) return;
       e.preventDefault();
-      zoomAnchorPx.current = e.clientX - el.getBoundingClientRect().left - GUTTER;
+      zoomAnchorPx.current = e.clientX - el.getBoundingClientRect().left - readTimelineGutter(el);
       zoom.by(Math.exp(-e.deltaY * 0.01));
     };
     el.addEventListener("wheel", wheel, { passive: false });
@@ -121,8 +128,9 @@ export function Timeline(p: Props) {
   }, [zoom]);
 
   const tAt = (clientX: number) => {
-    const r = inner.current!.getBoundingClientRect();
-    return Math.max(0, Math.round(scale.t(clientX - r.left - GUTTER - 4)));
+    const el = inner.current!;
+    const r = el.getBoundingClientRect();
+    return Math.max(0, Math.round(scale.t(clientX - r.left - readTimelineGutter(el) - 4)));
   };
   const seekDrag = (e: React.PointerEvent) => {
     if (!p.onSeek) return;
@@ -157,7 +165,7 @@ export function Timeline(p: Props) {
     ),
   }));
   const contentWidth = Math.max(scale.width, ...laidOut.flatMap((l) => l.placed.map((c) => c.x + c.w))) + TAIL_ROOM;
-  const width = GUTTER + contentWidth;
+  const width = readTimelineGutter(scroller.current) + contentWidth;
 
   const renderRow = ({ row: r, placed, tracks }: (typeof laidOut)[number]) => {
     const groupKey = (t: number) => groupKeyOf(r, t);
@@ -236,7 +244,7 @@ export function Timeline(p: Props) {
         scroller={scroller}
         onPan={(centerX) => {
           const el = scroller.current;
-          if (el) el.scrollLeft = centerX - (el.clientWidth - GUTTER) / 2;
+          if (el) el.scrollLeft = centerX - (el.clientWidth - readTimelineGutter(el)) / 2;
         }}
       />
       <div className="tl-scroll" ref={scroller}>
@@ -295,12 +303,12 @@ export function Timeline(p: Props) {
             );
           })}
 
-          <div className="tl-overlay tl-folds" style={{ left: GUTTER }}>
+          <div className="tl-overlay tl-folds" style={{ left: "var(--tl-gutter)" }}>
             {folds.map((s) => (
               <div key={s.t0} className="fold" style={{ left: s.x0, width: s.x1 - s.x0 }} />
             ))}
           </div>
-          <div className={`tl-overlay${p.glide ? " glide" : ""}`} style={{ left: GUTTER }}>
+          <div className={`tl-overlay${p.glide ? " glide" : ""}`} style={{ left: "var(--tl-gutter)" }}>
             {p.playhead !== undefined && (
               <div className="tl-playhead" style={{ transform: `translateX(${scale.x(p.playhead) + 2}px)` }}>
                 <span style={scale.x(p.playhead) < 24 ? { transform: "none" } : undefined}>{clock(p.playhead)}</span>
@@ -320,7 +328,7 @@ function Overview({ chips, scale, total, playhead, scroller, onPan }: { chips: C
     const el = scroller.current;
     if (!el) return;
     const sync = () => {
-      const visible = el.clientWidth - GUTTER;
+      const visible = el.clientWidth - readTimelineGutter(el);
       setOverflows(total > visible + 1);
       if (!view.current) return;
       const left = Math.min(100, (el.scrollLeft / total) * 100);

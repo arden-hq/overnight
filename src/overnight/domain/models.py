@@ -34,15 +34,74 @@ def json_equal(left: object, right: object) -> bool:
     return type(left) is type(right) and left == right
 
 
+def _find_augmenting_path(
+    start: int, adjacency: list[list[int]], matched_value: dict[int, int]
+) -> tuple[int, int, dict[int, int]] | None:
+    parent_pattern: dict[int, int] = {}
+    queue = [start]
+    visited_patterns = {start}
+    cursor = 0
+    while cursor < len(queue):
+        p_idx = queue[cursor]
+        cursor += 1
+        for v_idx in adjacency[p_idx]:
+            if v_idx not in matched_value:
+                return p_idx, v_idx, parent_pattern
+            next_p = matched_value[v_idx]
+            if next_p not in visited_patterns:
+                visited_patterns.add(next_p)
+                parent_pattern[next_p] = p_idx
+                queue.append(next_p)
+    return None
+
+
+def _distinct_list_matches(value: list | tuple, pattern: list | tuple) -> bool:
+    if len(pattern) > len(value):
+        return False
+    if not pattern:
+        return True
+    adjacency = [
+        [index for index, item in enumerate(value) if json_matches(item, expected)]
+        for expected in pattern
+    ]
+    if any(not candidates for candidates in adjacency):
+        return False
+
+    matched_pattern: dict[int, int] = {}
+    matched_value: dict[int, int] = {}
+    for p_idx, candidates in enumerate(adjacency):
+        for v_idx in candidates:
+            if v_idx not in matched_value:
+                matched_pattern[p_idx] = v_idx
+                matched_value[v_idx] = p_idx
+                break
+
+    for start in range(len(pattern)):
+        if start in matched_pattern:
+            continue
+        found = _find_augmenting_path(start, adjacency, matched_value)
+        if found is None:
+            return False
+        cur_p, cur_v, parent_pattern = found
+        while True:
+            prev_v = matched_pattern.get(cur_p)
+            matched_pattern[cur_p] = cur_v
+            matched_value[cur_v] = cur_p
+            if cur_p == start:
+                break
+            assert prev_v is not None
+            cur_p = parent_pattern[cur_p]
+            cur_v = prev_v
+    return True
+
+
 def json_matches(value: object, pattern: object) -> bool:
     if isinstance(pattern, Mapping):
         return isinstance(value, Mapping) and all(
             key in value and json_matches(value[key], expected) for key, expected in pattern.items()
         )
     if isinstance(pattern, (list, tuple)):
-        return isinstance(value, (list, tuple)) and all(
-            any(json_matches(item, expected) for item in value) for expected in pattern
-        )
+        return isinstance(value, (list, tuple)) and _distinct_list_matches(value, pattern)
     return json_equal(value, pattern)
 
 
@@ -70,6 +129,7 @@ class Context:
     chat_id: str | None = None
     task_id: str | None = None
     notices: list[Notice] = field(default_factory=list)
+    reserved_ids: frozenset[str] = field(default_factory=frozenset)
 
     def notify(
         self, recipients: Iterable[str], kind: NotificationKind, ref: str, summary: str

@@ -3,9 +3,11 @@ from collections.abc import Callable, Iterable, Mapping
 from pydantic import JsonValue
 
 from overnight.domain.contracts import (
+    AccessDenied,
     CompoundCondition,
     Condition,
     NegatedCondition,
+    OperationFailed,
     Reference,
     ResultEquals,
     ResultExists,
@@ -79,10 +81,10 @@ def resolve_references(
     reference = Reference.model_validate(json_object(value)).target
     prior = results.get(reference.result)
     if prior is None or prior.status != ResultStatus.SUCCEEDED:
-        raise ValueError(f"unavailable result reference: {reference.result}")
+        raise OperationFailed(f"unavailable result reference: {reference.result}")
     if not trusted_event and owners[reference.result] != owner:
-        raise PermissionError("result reference not permitted")
+        raise AccessDenied("result reference not permitted")
     try:
         return json_value(at_path(prior.value, reference.path))
     except KeyError as error:
-        raise ValueError(f"missing result reference path: {reference.result}") from error
+        raise OperationFailed(f"missing result reference path: {reference.result}") from error

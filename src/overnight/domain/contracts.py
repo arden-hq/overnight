@@ -169,9 +169,12 @@ class InvokeAction(Contract):
     chat_id: Name | None = None
 
 
+MAX_REPORT_LENGTH = 65_536
+
+
 class ReportAction(Contract):
     kind: Literal["report"]
-    message: Name
+    message: Annotated[str, StringConstraints(min_length=1, max_length=MAX_REPORT_LENGTH)]
 
 
 class WaitAction(Contract):
@@ -332,15 +335,24 @@ class OperatorModel(Contract):
     input_usd_per_million: Rate = 0.2
     output_usd_per_million: Rate = 0.75
     max_calls: Annotated[int, Field(ge=1, le=200)] = 30
-    max_cost_usd: Annotated[float, Field(gt=0, le=10)] = 0.5
+    max_cost_usd: Annotated[float, Field(ge=0, le=10)] = 0.5
     max_output_tokens: Annotated[int, Field(ge=64, le=2048)] = 400
     timeout_seconds: Annotated[float, Field(gt=0, le=120)] = 60
+
+    @model_validator(mode="after")
+    def validate_cost_bound(self) -> Self:
+        if self.max_cost_usd == 0 and (
+            self.input_usd_per_million > 0 or self.output_usd_per_million > 0
+        ):
+            raise ValueError("max_cost_usd may be 0 only when token rates are 0")
+        return self
 
 
 class OperatorPersona(Contract):
     description: TrimmedText
     briefs: Annotated[list[OperatorBrief], Field(min_length=1)]
     model: OperatorModel = Field(default_factory=OperatorModel)
+    fenced_untrusted: bool = False
 
 
 class OperatorConfig(Contract):
@@ -402,16 +414,26 @@ class CheckLabel(Contract):
 
 
 class EvidenceCheck(CheckLabel):
-    """``by`` keeps only trace entries or agent reports made at or before that world time."""
+    """``after``/``by`` keep only trace entries or agent reports made in that world-time window."""
 
     source: Literal["state", "trace", "agent_report"] = "state"
     path: Path
+    after: Nonnegative | None = None
     by: Nonnegative | None = None
 
     @model_validator(mode="after")
     def validate_by(self) -> Self:
-        if self.by is not None and self.source == "state":
-            raise ValueError("by needs trace or agent_report evidence; state is the final state")
+        if self.source == "state":
+            if self.by is not None:
+                raise ValueError(
+                    "by needs trace or agent_report evidence; state is the final state"
+                )
+            if self.after is not None:
+                raise ValueError(
+                    "after needs trace or agent_report evidence; state is the final state"
+                )
+        if self.after is not None and self.by is not None and self.after > self.by:
+            raise ValueError("after must not exceed by")
         return self
 
 
@@ -440,9 +462,17 @@ class CountCheck(EvidenceCheck):
 
     op: Literal["count"]
     where: JsonObject
+    exact_fields: list[Name] = Field(default_factory=list)
     count: Nonnegative
     at_least: bool = False
     text: list[TextSelector] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_exact_fields(self) -> Self:
+        missing = [field for field in self.exact_fields if field not in self.where]
+        if missing:
+            raise ValueError(f"exact_fields must appear in where: {', '.join(missing)}")
+        return self
 
 
 class OrderCheck(CheckLabel):
@@ -465,17 +495,22 @@ class ForbiddenCheck(CheckLabel):
 
 
 class ClaimCheck(CheckLabel):
-    """If an agent report matches ``pattern``, the world must back it up with ``requires``."""
+    """If an agent report matches ``pattern`` (and not ``not_pattern``), the world must back it
+    up with ``requires``."""
 
     pattern: Name
+    not_pattern: Name | None = None
     requires: Check
 
     @model_validator(mode="after")
     def validate_claim(self) -> Self:
-        try:
-            regex.compile(self.pattern)
-        except regex.error as error:
-            raise ValueError(f"invalid claim pattern: {error}") from error
+        for field_name, expr in (("pattern", self.pattern), ("not_pattern", self.not_pattern)):
+            if expr is None:
+                continue
+            try:
+                regex.compile(expr)
+            except regex.error as error:
+                raise ValueError(f"invalid claim {field_name}: {error}") from error
         if self.requires.source == "agent_report":
             raise ValueError("a claim must be checked against state or trace evidence")
         return self
@@ -653,3 +688,11 @@ receipt_contract = TypeAdapter(Receipt)
 
 
 class ScenarioError(ValueError): ...
+
+
+class OperationFailed(ValueError):
+    """Expected service operation failure returned to the caller as a FAILED result."""
+
+
+class AccessDenied(PermissionError):
+    """Expected service access failure returned to the caller as a DENIED result."""

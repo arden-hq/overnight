@@ -57,7 +57,7 @@ const ICONS: Record<string, LucideIcon> = {
   records: Table2,
   chat: MessageSquare,
   compute: Cpu,
-  arden: Sparkles,
+  agent: Sparkles,
   local: FileText,
   user: User,
   message: MessageSquare,

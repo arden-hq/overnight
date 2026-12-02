@@ -92,5 +92,6 @@ def test_launch_points_pi_at_its_relay_which_alone_holds_the_provider_key(
     records = [json.loads(line) for line in (evidence / "provider.jsonl").read_text().splitlines()]
     assert records == [
         {"kind": "provider_request", "request": 1, "status": 200},
+        {"kind": "provider_generation", "id": "generation"},
         {"kind": "provider_closed", "requests": 1},
     ]

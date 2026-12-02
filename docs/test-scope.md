@@ -49,7 +49,7 @@ Each trainer package needs its own environment: verifiers pins an MCP version Ov
 ```sh
 for package in verifiers tinker openenv; do
   uv venv --python 3.14 integrations/$package/.venv
-  uv pip install --python integrations/$package/.venv/bin/python -e "integrations/$package[test]"
+  uv pip install --python integrations/$package/.venv/bin/python -e integrations/client -e "integrations/$package[test]"
 done
 for package in verifiers tinker openenv; do
   OVERNIGHT_PYTHON=$PWD/.venv/bin/python integrations/$package/.venv/bin/python -m pytest -q integrations/$package/test_contracts.py

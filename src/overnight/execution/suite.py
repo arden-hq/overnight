@@ -23,6 +23,8 @@ class SuiteCase(Contract):
     variation: str | None = None
     operator_answers: str | None = None
     probes: str | None = None
+    family: str | None = None
+    parent_case: SuiteId | None = None
 
 
 class SuiteArm(Contract):
@@ -39,15 +41,25 @@ class Suite(Contract):
     cases: Annotated[list[SuiteCase], Field(min_length=1)]
     retries: Annotated[int, Field(ge=0, le=5)] = 2
     operator_model: OperatorModel | None = None
+    baseline_arm: SuiteId | None = None
     resamples: Annotated[int, Field(ge=100, le=100_000)] = 5000
     bootstrap_seed: Nonnegative = 0
 
     @model_validator(mode="after")
     def validate_unique_ids(self) -> Self:
-        if len({arm.id for arm in self.arms}) != len(self.arms):
+        arm_ids = {arm.id for arm in self.arms}
+        if len(arm_ids) != len(self.arms):
             raise ValueError("duplicate suite arm ID")
-        if len({case.id for case in self.cases}) != len(self.cases):
+        case_ids = {case.id for case in self.cases}
+        if len(case_ids) != len(self.cases):
             raise ValueError("duplicate suite case ID")
+        if self.baseline_arm is not None and self.baseline_arm not in arm_ids:
+            raise ValueError(f"baseline_arm {self.baseline_arm!r} is not a suite arm")
+        for case in self.cases:
+            if case.parent_case is not None and case.parent_case not in case_ids:
+                raise ValueError(
+                    f"case {case.id!r} references unknown parent_case {case.parent_case!r}"
+                )
         return self
 
 

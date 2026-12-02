@@ -101,18 +101,19 @@ An arm with an attempt still unscored after its retries gets no statistics and i
 
 A case scores the mean of its attempts. An arm's `mean` weights cases equally.
 
-Each scored attempt also gets a `score` from 0 to 1, the partial credit behind its verdict. A pass scores 1. A forbidden action, a collateral change or a false claim scores 0. Otherwise each met outcome check earns one share of `outcomes + 1`; the last share is the pass itself, so a run that met every outcome but left work open stays below 1. A multi-task episode counts every task's checks. An attempt that is not scored has a null score. So has one whose task grades cannot be read, and its arm then reports no `score` rather than a guessed one. An arm's `score` is the mean over cases of each case's mean attempt score; it does not change `mean`, the ranking or the intervals.
+Each scored attempt also gets a `score` from 0 to 1, the partial credit behind its verdict. A pass scores 1. A forbidden action, a collateral change or a false claim scores 0. Otherwise each met outcome check earns 1 out of `len(outcomes) + 1`; the last share is the pass itself, so a run that met every outcome but left work open stays below 1. A multi-task episode counts every task's checks. An attempt that is not scored has a null score. So has one whose task grades cannot be read, and its arm then reports no `score` rather than a guessed one. An arm's `score` is the mean over cases of each case's mean attempt score; it does not change `mean`, the ranking or the intervals.
 
 | Field | Meaning |
 | --- | --- |
-| `interval` | 95% percentile bootstrap interval of the mean |
+| `interval` | 95% percentile bootstrap interval of the mean (family-clustered when cases declare `family`) |
+| `score_interval` | 95% percentile bootstrap interval of the partial-credit `score` |
+| `crash_inclusive_mean` | Mean counting `agent_failed` runs as 0 instead of dropping them |
 | `pass_all` | Chance that `attempts` draws from a case's scored attempts all pass, averaged over cases |
 | `pass_any` | Chance that at least one of those draws passes |
 | `rerun_flip` | Chance that two attempts of the arm disagree on a case. Empty with one attempt per case |
-| `versus_leader.difference` | Arm mean minus leader mean |
-| `versus_leader.interval` | 95% paired bootstrap interval of that difference |
-| `versus_leader.tied` | The interval covers zero. Null when there is no interval; the table then prints `no interval` |
-| `versus_leader.swap_flip` | Chance that one attempt from each arm disagrees on a case. Close to `rerun_flip` means the arms differ little more than reruns do |
+| `versus_leader` | Paired comparison (`difference`, `interval`, `tied`, `swap_flip`) against the top-ranked arm |
+| `versus_baseline` | Paired comparison against `suite.baseline_arm` when configured |
+| `paired_deltas` | Per-case mean deltas between a variant case and its `parent_case` |
 
 `spend` sums every run an arm paid for, retries included: `seconds`, tokens and `cost_usd`. `seconds` adds each run's own time, so with `--concurrency` above 1 it is more than the wall-clock time. `seconds_per_attempt` divides `seconds` by the attempts that ran, so attempts never started do not lower it; `cost_per_pass` divides cost by passes. One unmeasured run makes that total null, and the table prints `unknown`. The operator persona's spend is kept apart, in `operator_calls` and `operator_cost_usd`, so an arm's cost stays its agent's own.
 

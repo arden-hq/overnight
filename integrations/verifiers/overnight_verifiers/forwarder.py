@@ -38,8 +38,9 @@ UNBOUNDED_HARNESS_CLIENT_TIMES_OUT = aiohttp.ClientTimeout(total=None)
 
 
 class PolicyForwarder:
-    def __init__(self, endpoint: str) -> None:
+    def __init__(self, endpoint: str, *, bind_host: str = "127.0.0.1") -> None:
         self._endpoint = URL(endpoint)
+        self._bind_host = bind_host
         self._client: aiohttp.ClientSession | None = None
         self.open = 0
         self.abandoned = 0
@@ -56,7 +57,7 @@ class PolicyForwarder:
         runner = web.AppRunner(app, access_log=None, handler_cancellation=True, shutdown_timeout=1)
         await runner.setup()
         sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
+        sock.bind((self._bind_host, 0))
         port = sock.getsockname()[1]
         try:
             async with aiohttp.ClientSession(
@@ -64,7 +65,9 @@ class PolicyForwarder:
             ) as client:
                 self._client = client
                 await web.SockSite(runner, sock).start()
-                yield str(self._endpoint.with_scheme("http").with_host("127.0.0.1").with_port(port))
+                yield str(
+                    self._endpoint.with_scheme("http").with_host(self._bind_host).with_port(port)
+                )
         finally:
             await runner.cleanup()
             sock.close()

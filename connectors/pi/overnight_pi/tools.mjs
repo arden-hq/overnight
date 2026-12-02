@@ -32,7 +32,7 @@ export default async function (pi) {
           const result = await client.callTool({
             name: tool.name,
             arguments: args,
-            _meta: { "arden/execution": {
+            _meta: { "overnight/execution": {
               run_id: context.sessionManager.getSessionId(),
               tool_call_id: toolCallId,
               chat_id: config.chat_id,

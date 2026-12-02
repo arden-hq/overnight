@@ -8,6 +8,7 @@ from overnight.domain.contracts import (
     JsonObject,
     Omittable,
     OmittableSortedNames,
+    OperationFailed,
     SortedNames,
     TrimmedText,
 )
@@ -22,7 +23,7 @@ from overnight.services.state import State, distinct
 def event_time(value: str) -> datetime:
     parsed = instant(value)
     if parsed is None:
-        raise ValueError("event time must be an ISO 8601 time with a UTC offset")
+        raise OperationFailed("event time must be an ISO 8601 time with a UTC offset")
     return parsed
 
 
@@ -114,7 +115,8 @@ class Calendar(Service[CalendarState]):
             if not _event_visible(event, context.actor.id):
                 continue
             starts_at = event_time(event.start)
-            if start is not None and starts_at < start:
+            ends_at = event_time(event.end)
+            if start is not None and ends_at <= start:
                 continue
             if end is not None and starts_at > end:
                 continue
@@ -129,7 +131,7 @@ class Calendar(Service[CalendarState]):
         validate_participants(args.attendees, context.actors, "attendees")
         row = CalendarEvent.model_validate(
             {
-                "id": next_id("event", state.events),
+                "id": next_id("event", state.events, context.reserved_ids),
                 "owner_id": context.actor.id,
                 "attendees": [],
                 **args.model_dump(exclude_unset=True),

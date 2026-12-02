@@ -1,5 +1,5 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { ApiError, RunList, RunSummary, ScenarioList, ScenarioSummary, StatusResponse, TraceLine, TraceQueryResult } from "../api/types";
+import type { ApiError, RunList, RunSummary, ScenarioList, ScenarioSummary, StatusResponse, SuiteList, SuiteSummary, TraceLine, TraceQueryResult } from "../api/types";
 import { parseJsonOrUndefined } from "./tolerant";
 
 export class ApiFailure extends Error {
@@ -115,8 +115,12 @@ export function useResource<T>(path: string | null): Resource<T> {
 }
 
 export const runPath = (id: string) => `/api/runs/${encodeURIComponent(id)}`;
+export const suitePath = (id: string) => `/api/suites/${encodeURIComponent(id)}`;
 export const scenarioPath = (id: string) => `/api/scenarios/${encodeURIComponent(id)}`;
+export const scenarioQaPath = (id: string) => `${scenarioPath(id)}/qa`;
 export const entryPath = (run: string, line: number) => `${runPath(run)}/entries/${line}`;
+export const evidenceListPath = (run: string) => `${runPath(run)}/evidence`;
+export const evidenceFilePath = (run: string, name: string) => `${runPath(run)}/evidence/${name.split("/").map(encodeURIComponent).join("/")}`;
 
 type LoadState = { kind: "loading" } | { kind: "error"; error: unknown } | { kind: "ready" };
 
@@ -125,6 +129,7 @@ interface Catalog {
   status: StatusResponse | undefined;
   scenarios: readonly ScenarioSummary[];
   runs: readonly RunSummary[];
+  suites: readonly SuiteSummary[];
   refresh: () => Promise<void>;
 }
 
@@ -137,17 +142,20 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<StatusResponse>();
   const [scenarios, setScenarios] = useState<readonly ScenarioSummary[]>([]);
   const [runs, setRuns] = useState<readonly RunSummary[]>([]);
+  const [suites, setSuites] = useState<readonly SuiteSummary[]>([]);
 
   const refresh = useCallback(async () => {
     try {
-      const [nextStatus, scenarioList, runList] = await Promise.all([
+      const [nextStatus, scenarioList, runList, suiteList] = await Promise.all([
         request<StatusResponse>("/api/status"),
         request<ScenarioList>("/api/scenarios"),
         request<RunList>("/api/runs"),
+        request<SuiteList>("/api/suites").catch(() => ({ suites: [], scanned_seconds: 0 })),
       ]);
       setStatus(nextStatus);
       setScenarios(scenarioList.scenarios);
       setRuns(runList.runs);
+      setSuites(suiteList.suites);
       setLoadState({ kind: "ready" });
     } catch (error) {
       setLoadState((current) => (current.kind === "ready" ? current : { kind: "error", error }));
@@ -162,7 +170,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [refresh]);
 
-  const value = useMemo<Catalog>(() => ({ loadState, status, scenarios, runs, refresh }), [loadState, status, scenarios, runs, refresh]);
+  const value = useMemo<Catalog>(() => ({ loadState, status, scenarios, runs, suites, refresh }), [loadState, status, scenarios, runs, suites, refresh]);
   return createElement(CatalogContext.Provider, { value }, children);
 }
 

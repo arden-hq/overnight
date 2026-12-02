@@ -19,8 +19,20 @@ from overnight.domain.contracts import CompatibleProvider, Provider
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
+DEFAULT_MODEL = "openai/gpt-6-luna"
+DEFAULT_INPUT_USD_PER_MILLION = 0.2
+DEFAULT_OUTPUT_USD_PER_MILLION = 0.75
 
-__all__ = ["CompatibleProvider", "Provider", "api_key", "endpoint", "provider_record"]
+__all__ = [
+    "CompatibleProvider",
+    "DEFAULT_INPUT_USD_PER_MILLION",
+    "DEFAULT_MODEL",
+    "DEFAULT_OUTPUT_USD_PER_MILLION",
+    "Provider",
+    "api_key",
+    "endpoint",
+    "provider_record",
+]
 
 
 def api_key(provider: CompatibleProvider) -> str:

@@ -23,6 +23,348 @@
       "title": "ApiError",
       "type": "object"
     },
+    "ArmReport": {
+      "additionalProperties": false,
+      "properties": {
+        "arm_id": {
+          "title": "Arm Id",
+          "type": "string"
+        },
+        "cases": {
+          "items": {
+            "$ref": "#/$defs/CaseResult"
+          },
+          "title": "Cases",
+          "type": "array"
+        },
+        "counts": {
+          "$ref": "#/$defs/OutcomeCounts"
+        },
+        "crash_inclusive_mean": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Crash Inclusive Mean"
+        },
+        "interval": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Interval"
+        },
+        "mean": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mean"
+        },
+        "paired_deltas": {
+          "items": {
+            "$ref": "#/$defs/PairedDelta"
+          },
+          "title": "Paired Deltas",
+          "type": "array"
+        },
+        "pass_all": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pass All"
+        },
+        "pass_any": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pass Any"
+        },
+        "ranked": {
+          "title": "Ranked",
+          "type": "boolean"
+        },
+        "rerun_flip": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rerun Flip"
+        },
+        "score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Score"
+        },
+        "score_interval": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Score Interval"
+        },
+        "spend": {
+          "$ref": "#/$defs/ArmSpend"
+        },
+        "versus_baseline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaderComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "versus_leader": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaderComparison"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "arm_id",
+        "ranked",
+        "mean",
+        "score",
+        "interval",
+        "pass_all",
+        "pass_any",
+        "rerun_flip",
+        "counts",
+        "versus_leader",
+        "spend",
+        "cases"
+      ],
+      "title": "ArmReport",
+      "type": "object"
+    },
+    "ArmSpend": {
+      "additionalProperties": false,
+      "properties": {
+        "cost_per_pass": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Per Pass"
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Usd"
+        },
+        "input_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Tokens"
+        },
+        "operator_calls": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operator Calls"
+        },
+        "operator_cost_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operator Cost Usd"
+        },
+        "output_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Tokens"
+        },
+        "seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seconds"
+        },
+        "seconds_per_attempt": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seconds Per Attempt"
+        }
+      },
+      "title": "ArmSpend",
+      "type": "object"
+    },
+    "AttemptOutcome": {
+      "enum": [
+        "passed",
+        "failed",
+        "agent_failed",
+        "unknown",
+        "invalid",
+        "error",
+        "missing"
+      ],
+      "type": "string"
+    },
+    "CaseResult": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "outcomes": {
+          "items": {
+            "$ref": "#/$defs/AttemptOutcome"
+          },
+          "title": "Outcomes",
+          "type": "array"
+        },
+        "passes": {
+          "title": "Passes",
+          "type": "integer"
+        },
+        "scored": {
+          "title": "Scored",
+          "type": "integer"
+        },
+        "scores": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Scores",
+          "type": "array"
+        }
+      },
+      "required": [
+        "case_id",
+        "passes",
+        "scored",
+        "outcomes",
+        "scores"
+      ],
+      "title": "CaseResult",
+      "type": "object"
+    },
     "CheckView": {
       "additionalProperties": false,
       "properties": {
@@ -224,6 +566,117 @@
       "title": "Divergence",
       "type": "object"
     },
+    "EvidenceContent": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "title": "Content",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "run_id": {
+          "title": "Run Id",
+          "type": "string"
+        },
+        "size": {
+          "title": "Size",
+          "type": "integer"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "run_id",
+        "name",
+        "size",
+        "truncated",
+        "content"
+      ],
+      "title": "EvidenceContent",
+      "type": "object"
+    },
+    "EvidenceFile": {
+      "additionalProperties": false,
+      "properties": {
+        "modified": {
+          "title": "Modified",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "size": {
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "size",
+        "modified"
+      ],
+      "title": "EvidenceFile",
+      "type": "object"
+    },
+    "EvidenceList": {
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "items": {
+            "$ref": "#/$defs/EvidenceFile"
+          },
+          "title": "Files",
+          "type": "array"
+        },
+        "run_id": {
+          "title": "Run Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "files"
+      ],
+      "title": "EvidenceList",
+      "type": "object"
+    },
+    "FamilyList": {
+      "additionalProperties": false,
+      "properties": {
+        "families": {
+          "items": {
+            "$ref": "#/$defs/FamilySummary"
+          },
+          "title": "Families",
+          "type": "array"
+        }
+      },
+      "required": [
+        "families"
+      ],
+      "title": "FamilyList",
+      "type": "object"
+    },
+    "FamilySummary": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "FamilySummary",
+      "type": "object"
+    },
     "FrozenJson": {
       "$ref": "#/$defs/JsonValue"
     },
@@ -254,6 +707,71 @@
         "forbidden"
       ],
       "type": "string"
+    },
+    "LeaderComparison": {
+      "additionalProperties": false,
+      "properties": {
+        "difference": {
+          "title": "Difference",
+          "type": "number"
+        },
+        "interval": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Interval"
+        },
+        "leader": {
+          "title": "Leader",
+          "type": "string"
+        },
+        "swap_flip": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Swap Flip"
+        },
+        "tied": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Tied"
+        }
+      },
+      "required": [
+        "leader",
+        "difference",
+        "interval",
+        "tied",
+        "swap_flip"
+      ],
+      "title": "LeaderComparison",
+      "type": "object"
     },
     "OperationState": {
       "enum": [
@@ -292,6 +810,79 @@
       "title": "OperationView",
       "type": "object"
     },
+    "OutcomeCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_failed": {
+          "title": "Agent Failed",
+          "type": "integer"
+        },
+        "error": {
+          "title": "Error",
+          "type": "integer"
+        },
+        "failed": {
+          "title": "Failed",
+          "type": "integer"
+        },
+        "invalid": {
+          "title": "Invalid",
+          "type": "integer"
+        },
+        "missing": {
+          "title": "Missing",
+          "type": "integer"
+        },
+        "passed": {
+          "title": "Passed",
+          "type": "integer"
+        },
+        "retries": {
+          "title": "Retries",
+          "type": "integer"
+        },
+        "unknown": {
+          "title": "Unknown",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "agent_failed",
+        "unknown",
+        "invalid",
+        "error",
+        "missing",
+        "retries"
+      ],
+      "title": "OutcomeCounts",
+      "type": "object"
+    },
+    "PairedDelta": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "difference": {
+          "title": "Difference",
+          "type": "number"
+        },
+        "parent_case": {
+          "title": "Parent Case",
+          "type": "string"
+        }
+      },
+      "required": [
+        "case_id",
+        "parent_case",
+        "difference"
+      ],
+      "title": "PairedDelta",
+      "type": "object"
+    },
     "Pending": {
       "additionalProperties": false,
       "properties": {
@@ -311,6 +902,59 @@
         "approvals"
       ],
       "title": "Pending",
+      "type": "object"
+    },
+    "ProbeResult": {
+      "additionalProperties": false,
+      "properties": {
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "probe": {
+          "title": "Probe",
+          "type": "string"
+        },
+        "rejections": {
+          "default": 0,
+          "title": "Rejections",
+          "type": "integer"
+        },
+        "unproven": {
+          "default": false,
+          "title": "Unproven",
+          "type": "boolean"
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Verdict"
+        }
+      },
+      "required": [
+        "probe",
+        "verdict",
+        "ok"
+      ],
+      "title": "ProbeResult",
       "type": "object"
     },
     "ProvenanceSummary": {
@@ -609,13 +1253,12 @@
         "verdict": {
           "anyOf": [
             {
-              "type": "string"
+              "$ref": "#/$defs/Verdict"
             },
             {
               "type": "null"
             }
-          ],
-          "title": "Verdict"
+          ]
         }
       },
       "required": [
@@ -841,13 +1484,12 @@
         "verdict": {
           "anyOf": [
             {
-              "type": "string"
+              "$ref": "#/$defs/Verdict"
             },
             {
               "type": "null"
             }
-          ],
-          "title": "Verdict"
+          ]
         }
       },
       "required": [
@@ -986,13 +1628,12 @@
         "verdict": {
           "anyOf": [
             {
-              "type": "string"
+              "$ref": "#/$defs/Verdict"
             },
             {
               "type": "null"
             }
-          ],
-          "title": "Verdict"
+          ]
         }
       },
       "required": [
@@ -1095,6 +1736,38 @@
         "scenarios"
       ],
       "title": "ScenarioList",
+      "type": "object"
+    },
+    "ScenarioQa": {
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "probes": {
+          "items": {
+            "$ref": "#/$defs/ProbeResult"
+          },
+          "title": "Probes",
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "defect",
+            "no_oracle"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "case_id",
+        "status",
+        "probes"
+      ],
+      "title": "ScenarioQa",
       "type": "object"
     },
     "ScenarioSummary": {
@@ -1317,6 +1990,199 @@
       "title": "StatusResponse",
       "type": "object"
     },
+    "SuiteDetail": {
+      "additionalProperties": false,
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/SuiteReport"
+        },
+        "summary": {
+          "$ref": "#/$defs/SuiteSummary"
+        }
+      },
+      "required": [
+        "summary",
+        "report"
+      ],
+      "title": "SuiteDetail",
+      "type": "object"
+    },
+    "SuiteList": {
+      "additionalProperties": false,
+      "properties": {
+        "scanned_seconds": {
+          "title": "Scanned Seconds",
+          "type": "number"
+        },
+        "suites": {
+          "items": {
+            "$ref": "#/$defs/SuiteSummary"
+          },
+          "title": "Suites",
+          "type": "array"
+        }
+      },
+      "required": [
+        "suites",
+        "scanned_seconds"
+      ],
+      "title": "SuiteList",
+      "type": "object"
+    },
+    "SuiteReport": {
+      "additionalProperties": false,
+      "properties": {
+        "arms": {
+          "items": {
+            "$ref": "#/$defs/ArmReport"
+          },
+          "title": "Arms",
+          "type": "array"
+        },
+        "attempts": {
+          "title": "Attempts",
+          "type": "integer"
+        },
+        "baseline_arm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Baseline Arm"
+        },
+        "bootstrap_seed": {
+          "title": "Bootstrap Seed",
+          "type": "integer"
+        },
+        "cases": {
+          "title": "Cases",
+          "type": "integer"
+        },
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "leader": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Leader"
+        },
+        "resamples": {
+          "title": "Resamples",
+          "type": "integer"
+        },
+        "suite_id": {
+          "title": "Suite Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "suite_id",
+        "attempts",
+        "cases",
+        "resamples",
+        "bootstrap_seed",
+        "leader",
+        "complete",
+        "arms"
+      ],
+      "title": "SuiteReport",
+      "type": "object"
+    },
+    "SuiteSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "arms": {
+          "title": "Arms",
+          "type": "integer"
+        },
+        "attempts": {
+          "title": "Attempts",
+          "type": "integer"
+        },
+        "baseline_arm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Baseline Arm"
+        },
+        "cases": {
+          "title": "Cases",
+          "type": "integer"
+        },
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "leader": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Leader"
+        },
+        "modified": {
+          "title": "Modified",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "root": {
+          "title": "Root",
+          "type": "integer"
+        },
+        "suite_id": {
+          "title": "Suite Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "suite_id",
+        "name",
+        "path",
+        "root",
+        "modified",
+        "arms",
+        "cases",
+        "attempts",
+        "leader",
+        "baseline_arm",
+        "complete"
+      ],
+      "title": "SuiteSummary",
+      "type": "object"
+    },
     "TaskView": {
       "additionalProperties": false,
       "properties": {
@@ -1389,13 +2255,12 @@
         "verdict": {
           "anyOf": [
             {
-              "type": "string"
+              "$ref": "#/$defs/Verdict"
             },
             {
               "type": "null"
             }
-          ],
-          "title": "Verdict"
+          ]
         }
       },
       "required": [
@@ -1755,11 +2620,36 @@
       ],
       "title": "TraceStep",
       "type": "object"
+    },
+    "Verdict": {
+      "enum": [
+        "passed",
+        "failed",
+        "unknown",
+        "invalid"
+      ],
+      "title": "Verdict",
+      "type": "string"
     }
   },
   "properties": {
     "ApiError": {
       "$ref": "#/$defs/ApiError"
+    },
+    "EvidenceContent": {
+      "$ref": "#/$defs/EvidenceContent"
+    },
+    "EvidenceFile": {
+      "$ref": "#/$defs/EvidenceFile"
+    },
+    "EvidenceList": {
+      "$ref": "#/$defs/EvidenceList"
+    },
+    "FamilyList": {
+      "$ref": "#/$defs/FamilyList"
+    },
+    "FamilySummary": {
+      "$ref": "#/$defs/FamilySummary"
     },
     "RunComparison": {
       "$ref": "#/$defs/RunComparison"
@@ -1782,11 +2672,23 @@
     "ScenarioList": {
       "$ref": "#/$defs/ScenarioList"
     },
+    "ScenarioQa": {
+      "$ref": "#/$defs/ScenarioQa"
+    },
     "ScenarioValidation": {
       "$ref": "#/$defs/ScenarioValidation"
     },
     "StatusResponse": {
       "$ref": "#/$defs/StatusResponse"
+    },
+    "SuiteDetail": {
+      "$ref": "#/$defs/SuiteDetail"
+    },
+    "SuiteList": {
+      "$ref": "#/$defs/SuiteList"
+    },
+    "SuiteSummary": {
+      "$ref": "#/$defs/SuiteSummary"
     },
     "TraceLine": {
       "$ref": "#/$defs/TraceLine"

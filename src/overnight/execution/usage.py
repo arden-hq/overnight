@@ -1,8 +1,14 @@
+import errno
 import math
+import os
+import stat
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import BinaryIO
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+MAX_USAGE_BYTES = 1_048_576
 
 
 class ProcessUsage(BaseModel):
@@ -74,11 +80,35 @@ def total_usage(usages: Iterable[ProcessUsage]) -> ProcessUsage:
     return total
 
 
+def open_regular(path: Path) -> BinaryIO:
+    """Open an existing regular file without following symlinks or blocking on FIFOs."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    with open_regular(path) as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"file exceeds {max_bytes} byte limit")
+    return data
+
+
 def read_usage(provenance_paths: Sequence[Path]) -> ProcessUsage:
     usages: list[ProcessUsage] = []
     for path in provenance_paths:
         try:
-            usages.append(ProcessUsage.model_validate_json(usage_path(path).read_text()))
+            usages.append(
+                ProcessUsage.model_validate_json(
+                    read_regular_bytes(usage_path(path), MAX_USAGE_BYTES)
+                )
+            )
         except OSError, ValueError:
             usages.append(UNMEASURED)
     return total_usage(usages)

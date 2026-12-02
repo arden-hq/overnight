@@ -9,10 +9,10 @@ import httpx
 from pydantic import BaseModel, Field, model_validator
 
 from overnight.adapters.config import Factory, Launch, SessionContext
-from overnight.adapters.evidence import source_identity
+from overnight.adapters.evidence import UsageMeter, source_identity
 from overnight.adapters.files import write_private_json
 from overnight.adapters.http import serve_http
-from overnight.adapters.provider import Provider, api_key, endpoint, provider_record
+from overnight.adapters.provider import DEFAULT_MODEL, Provider, api_key, endpoint, provider_record
 from overnight.adapters.provider_relay import ProviderRelay, RequestBudget, run_capture
 from overnight.domain.contracts import JsonObject
 from overnight.execution.harness import Capabilities
@@ -31,7 +31,7 @@ class PiOptions(RequestBudget):
     runtime: Path = Field(strict=False)
     provider: Provider = "openrouter"
     native: NativeProfile = Field(default_factory=NativeProfile)
-    model: str = "openai/gpt-6-luna"
+    model: str = DEFAULT_MODEL
     reasoning: bool = False
 
     @model_validator(mode="after")
@@ -141,7 +141,9 @@ async def prepare(context: SessionContext) -> Launch:
     os.close(os.open(root / "provider.jsonl", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     stack = AsyncExitStack()
     try:
-        client = await stack.enter_async_context(httpx.AsyncClient(timeout=90))
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(timeout=options.request_timeout_seconds)
+        )
         relay = ProviderRelay(
             options,
             options.provider,
@@ -149,6 +151,7 @@ async def prepare(context: SessionContext) -> Launch:
             secret,
             client,
             record,
+            UsageMeter(),
             capture=run_capture(),
         )
         relay_url = await stack.enter_async_context(serve_http(relay.app))
@@ -184,6 +187,7 @@ async def prepare(context: SessionContext) -> Launch:
         await stack.aclose()
 
     return Launch(
+        meters_usage=True,
         adapter_code=source_identity(Path(__file__).parent, "0.1.0"),
         runtime_code=runtime_code,
         model=ModelConfiguration(

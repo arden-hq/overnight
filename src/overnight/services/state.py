@@ -1,6 +1,6 @@
 from pydantic import ConfigDict
 
-from overnight.domain.contracts import Contract, JsonObject
+from overnight.domain.contracts import Contract, JsonObject, OperationFailed
 
 
 class State(Contract):
@@ -17,4 +17,4 @@ class State(Contract):
 
 def distinct(ids: list[str], label: str) -> None:
     if len(ids) != len(set(ids)):
-        raise ValueError(f"Duplicate {label} id")
+        raise OperationFailed(f"Duplicate {label} id")

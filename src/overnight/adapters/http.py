@@ -12,12 +12,12 @@ class _OwnedServer(uvicorn.Server):
 
 
 @asynccontextmanager
-async def serve_http(app: Starlette, port: int = 0):
-    """Serve on loopback only; port 0 picks a free port."""
+async def serve_http(app: Starlette, port: int = 0, host: str = "127.0.0.1"):
+    """Serve on the given bind host (loopback by default); port 0 picks a free port."""
     with socket.socket() as sock:
         if port:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", port))
+        sock.bind((host, port))
         sock.listen()
         sock.setblocking(False)
         server = _OwnedServer(uvicorn.Config(app, log_level="error", lifespan="off"))
@@ -35,7 +35,7 @@ async def serve_http(app: Starlette, port: int = 0):
                 while not server.started:
                     await anyio.sleep(0.01)
             try:
-                yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+                yield f"http://{host}:{sock.getsockname()[1]}"
             finally:
                 server.should_exit = True
                 with anyio.move_on_after(5):

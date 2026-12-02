@@ -12,8 +12,8 @@ from overnight.domain.contracts import Contract
 
 
 class Pricing(Contract):
-    input_usd_per_million: float = Field(default=0.75, gt=0)
-    output_usd_per_million: float = Field(default=4.5, gt=0)
+    input_usd_per_million: float = Field(default=0.75, ge=0)
+    output_usd_per_million: float = Field(default=4.5, ge=0)
 
 
 class IdentifiedModel(ChatCompletionsModel):
@@ -91,14 +91,27 @@ class Budget:
 
     def charge(self, result: ModelCall) -> None:
         usage = result.usage
+        cost_usd = usage.cost_usd if usage is not None else None
+        if cost_usd is None and usage is not None:
+            if usage.prompt_tokens is not None and usage.completion_tokens is not None:
+                cost_usd = (
+                    usage.prompt_tokens * self.pricing.input_usd_per_million
+                    + usage.completion_tokens * self.pricing.output_usd_per_million
+                ) / 1_000_000
+            elif (
+                self.pricing.input_usd_per_million == 0 and self.pricing.output_usd_per_million == 0
+            ):
+                cost_usd = 0.0
         self.meter.add(
             usage.prompt_tokens if usage else None,
             usage.completion_tokens if usage else None,
-            usage.cost_usd if usage else None,
+            cost_usd,
         )
-        if result.usage is None or result.usage.cost_usd is None:
+        if cost_usd is None:
             self.spent = self.limit
-            raise RuntimeError("OpenRouter omitted cost accounting; refusing another model call")
-        self.spent += result.usage.cost_usd
+            raise RuntimeError(
+                "Provider omitted cost and token accounting; refusing another model call"
+            )
+        self.spent += cost_usd
         if self.spent > self.limit:
-            raise RuntimeError("OpenRouter reported cost exceeds the reserved budget")
+            raise RuntimeError("Provider reported cost exceeds the reserved budget")

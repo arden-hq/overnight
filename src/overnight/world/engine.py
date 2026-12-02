@@ -1,9 +1,18 @@
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextlib import contextmanager
 from types import MappingProxyType
 
 from pydantic import JsonValue, ValidationError
 
-from overnight.domain.contracts import Event, FaultSpec, Invocation, JsonObject, Notification
+from overnight.domain.contracts import (
+    AccessDenied,
+    Event,
+    FaultSpec,
+    Invocation,
+    JsonObject,
+    Notification,
+    OperationFailed,
+)
 from overnight.domain.models import (
     Actor,
     Context,
@@ -81,6 +90,7 @@ class World:
         self._result_owners: dict[str, tuple[str, str | None]] = {}
         self._trace: list[TraceEntry] = []
         self._trace_sink = trace_sink
+        self._sink_buffer: list[TraceEntry] | None = None
         self._queue = EventQueue()
         self._invocation_ids: set[str] = set()
         self._validate_grants()
@@ -210,8 +220,26 @@ class World:
         )
         self._trace.append(entry)
         if self._trace_sink is not None:
-            self._trace_sink(entry)
+            if self._sink_buffer is not None:
+                self._sink_buffer.append(entry)
+            else:
+                self._trace_sink(entry)
         return entry
+
+    @contextmanager
+    def _buffered_trace(self) -> Generator[None]:
+        buffered: list[TraceEntry] = []
+        previous = self._sink_buffer
+        self._sink_buffer = buffered
+        try:
+            yield
+        finally:
+            self._sink_buffer = previous
+            if previous is not None:
+                previous.extend(buffered)
+            elif self._trace_sink is not None:
+                for entry in buffered:
+                    self._trace_sink(entry)
 
     def _schedule_events(
         self, additions: tuple[Event, ...], *, allowed_dependencies: set[str]
@@ -326,9 +354,9 @@ class World:
             if session is None or not self._can_invoke(
                 actor, invocation.service_id, invocation.operation
             ):
-                raise PermissionError("operation not permitted")
+                raise AccessDenied("operation not permitted")
             if invocation.operation not in session.operations:
-                raise ValueError("unknown operation")
+                raise OperationFailed("unknown operation")
             resolved = resolve_references(
                 args,
                 (actor.id, invocation.chat_id),
@@ -337,7 +365,7 @@ class World:
                 self._result_owners,
             )
             if not isinstance(resolved, dict):
-                raise ValueError("invocation arguments must resolve to an object")
+                raise OperationFailed("invocation arguments must resolve to an object")
             args = resolved
             return Invocation.model_validate({**invocation.model_dump(mode="json"), "args": args})
         finally:
@@ -385,44 +413,54 @@ class World:
                 invocation, transition.status, transition.result, transition.error, event_id
             )
         service_id = invocation.service_id
-        self._schedule_events(tuple(transition.emissions), allowed_dependencies={invocation.id})
-        changed = self._sessions[service_id].commit(transition)
-        if changed:
-            self.record(
-                "state_change",
-                {"service_id": service_id, "state": self._sessions[service_id].snapshot()},
-                actor_id=invocation.actor_id,
-                invocation_id=invocation.id,
-                event_id=event_id,
-                task_id=invocation.task_id,
-                chat_id=invocation.chat_id,
-                cause_id=invocation.cause_id,
-            )
+        # Stage and validate all notifications BEFORE mutating service state or event queue
+        # so a notification collision can never leave a partially committed transition.
+        staged_notices: list[tuple[list[Posted], str | None]] = []
+        staged_ids: dict[str, Posted] = {}
+        staged_threads = dict(self._threads)
         for notice in transition.notices:
             chats = {
                 recipient: chat
                 for recipient in notice.recipients
-                if (chat := self._threads.get((recipient, service_id, notice.ref))) is not None
+                if (chat := staged_threads.get((recipient, service_id, notice.ref))) is not None
             }
-            self._record_posted(
-                self._notifications.post(
-                    time=self.now,
-                    cause=invocation.id,
-                    invoker=invocation.actor_id,
-                    recipients=notice.recipients,
-                    kind=notice.kind,
-                    service_id=service_id,
-                    ref=notice.ref,
-                    summary=notice.summary,
-                    chats=chats,
-                    invoker_chat=invocation.chat_id,
-                )
+            entries = self._notifications.prepare_post(
+                time=self.now,
+                cause=invocation.id,
+                invoker=invocation.actor_id,
+                recipients=notice.recipients,
+                kind=notice.kind,
+                service_id=service_id,
+                ref=notice.ref,
+                summary=notice.summary,
+                chats=chats,
+                invoker_chat=invocation.chat_id,
+                staged_ids=staged_ids,
             )
+            staged_notices.append((entries, notice.ref))
             if invocation.chat_id is not None:
-                self._threads[(invocation.actor_id, service_id, notice.ref)] = invocation.chat_id
-        return self._record_result(
-            invocation, ResultStatus.SUCCEEDED, transition.result, None, event_id
-        )
+                staged_threads[(invocation.actor_id, service_id, notice.ref)] = invocation.chat_id
+        self._schedule_events(tuple(transition.emissions), allowed_dependencies={invocation.id})
+        with self._buffered_trace():
+            changed = self._sessions[service_id].commit(transition)
+            if changed:
+                self.record(
+                    "state_change",
+                    {"service_id": service_id, "state": self._sessions[service_id].snapshot()},
+                    actor_id=invocation.actor_id,
+                    invocation_id=invocation.id,
+                    event_id=event_id,
+                    task_id=invocation.task_id,
+                    chat_id=invocation.chat_id,
+                    cause_id=invocation.cause_id,
+                )
+            for entries, ref in staged_notices:
+                self._record_posted(self._notifications.commit_post(entries))
+                if invocation.chat_id is not None and ref is not None:
+                    self._threads[(invocation.actor_id, service_id, ref)] = invocation.chat_id
+            return self._record_result(
+                invocation, ResultStatus.SUCCEEDED, transition.result, None, event_id
+            )
 
     def _begin_wait(self, invocation: Invocation, until: int) -> Result | PendingWait:
         inbox = self._notifications.resolve(invocation.actor_id, invocation.chat_id)
@@ -448,11 +486,11 @@ class World:
                 transition = self._apply_operation(resolved, actor, _event_id)
                 if transition.wait_until is not None:
                     return self._begin_wait(invocation, transition.wait_until)
-            except PermissionError as error:
+            except AccessDenied as error:
                 return self._record_result(
                     invocation, ResultStatus.DENIED, {}, str(error), _event_id
                 )
-            except ValueError as error:
+            except (OperationFailed, ValidationError) as error:
                 return self._record_result(
                     invocation, ResultStatus.FAILED, {}, _failure_message(error), _event_id
                 )

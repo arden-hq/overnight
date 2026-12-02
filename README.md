@@ -1,6 +1,6 @@
 # Overnight
 
-Overnight evaluates agents in a simulated workplace. A scenario defines people, permissions, starting data, timed events, and faults across mail, chat, calendar, shop, and records. The evaluator checks the final state and trace for task outcomes, forbidden actions, and collateral changes.
+Overnight evaluates and trains agents in a simulated workplace. A scenario defines people, permissions, starting data, timed events, and faults across mail, chat, calendar, shop, and records. The evaluator checks the final state and trace for task outcomes, forbidden actions, collateral changes, and grounded claims, persisting exact trace witnesses per check.
 
 The agent can be a script, a command, or a native harness. Native harnesses keep their own agent loop. Overnight owns the world, clock, and grading.
 
@@ -40,7 +40,7 @@ npm ci
 npm run dev
 ```
 
-Open [localhost:5173](http://localhost:5173) to edit scenarios, start scripted runs, and inspect or compare timelines. The workbench binds its API to loopback. For command, harness, or persona runs, start the API with `overnight serve --allow-live` and the UI with `npm run dev:web`. Replay recorded operator answers from the CLI and open the saved run.
+Open [localhost:5173](http://localhost:5173) to edit scenarios, run offline scenario QA, start scripted runs, inspect runs (including native evidence files), compare timelines, and review suite leaderboards. The workbench binds its API to loopback. For command, harness, or persona runs, start the API with `overnight serve --allow-live` and the UI with `npm run dev:web`. Replay recorded operator answers from the CLI and open the saved run.
 
 ## Reference
 

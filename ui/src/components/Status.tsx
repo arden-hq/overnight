@@ -6,7 +6,7 @@ import { STATUS_ICON, STATUS_TONE, STATUS_WORD } from "../lib/verdict";
 
 
 const TINT: Record<RunStatus, string> = {
-  ungraded: "border-dashed border-border text-muted-foreground bg-transparent",
+  invalid: "bg-fail/12 text-fail",
   pass: "bg-pass/12 text-pass",
   fail: "bg-fail/12 text-fail",
   unknown: "border-dashed border-border text-muted-foreground bg-transparent",

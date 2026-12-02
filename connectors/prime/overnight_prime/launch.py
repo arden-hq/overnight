@@ -103,7 +103,9 @@ async def prepare(context: SessionContext) -> Launch:
     descriptor = os.open(root / "prime.jsonl", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     try:
-        client = await stack.enter_async_context(httpx.AsyncClient(timeout=90))
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(timeout=options.request_timeout_seconds)
+        )
         relay = ProviderRelay(
             options,
             options.provider,

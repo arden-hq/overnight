@@ -10,7 +10,7 @@
 | `trace.jsonl` | The append-only world trace, one canonical `TraceEntry` per line. Each entry is appended as the world records it, so the file can be read while the run is in progress; a reader leaves out a last line that is not yet whole |
 | `final-state.json` | The final evaluator snapshot |
 | `usage.json` | Wall-clock `seconds` measured by the runner, plus the agent's model `calls`, tokens and `cost_usd`, and the operator persona's own under `operator` (zero for a scripted operator or a replay). Null means not measured, never zero |
-| `verdict.json` | Verdict, check results, pending work and any `failure`. Written last, so its presence marks complete evidence |
+| `verdict.json` | Verdict, check results, parallel check witnesses (`outcome_witnesses`, `collateral_witnesses`, `claim_witnesses`), pending work and any `failure`. Written last, so its presence marks complete evidence |
 | `task-outcomes.json` | Per-task outcomes for an episode |
 | `provenance.json` | Code, seed, adapter identity and the operator for this run |
 | `agent/` | The agent process's sidecars (`connector-N-generation-G`) and its own folder of the same name. For a [contained](harness-integration.md#isolation) agent, the folder holds its copied files. The host writes `connector-N-generation-G.egress.log` and `connector-N-generation-G.copy-errors.txt` beside that folder when applicable |
@@ -27,7 +27,9 @@ Overnight owns provenance. The core records the scenario, seed and its own code.
 
 ## Usage
 
-Connectors meter model calls with `UsageMeter`, which saves totals to the file named by `OVERNIGHT_USAGE_PATH`. Feather and Prime record each provider response. ACP connectors record what the agent reports; of these only OpenCode reports usage. Pi and Arden report nothing, so their tokens and cost stay null. A command wrapper may write the same file. A value left out of that file is null, not zero. A model turn or response with no usage, or one that was cancelled, failed or never answered, makes the process totals null, and a value that is not valid usage makes that field null. The exception is a running cost reported per session: it is already a total, so it stays. The meter marks each call as started before it is sent, so a process killed mid-call, by Overnight, its harness or anything else, leaves null totals. A request the provider refused with a client error is not counted. If any process in a run has no meter, the run's totals are null. These are provider-reported numbers read by the connector; no proxy checks them.
+Connectors meter model calls with `UsageMeter`, which saves totals to the file named by `OVERNIGHT_USAGE_PATH`. Feather, Prime, Pi, and OpenCode meter provider responses through the shared provider relay (with fallback token-based cost calculation when local engines omit `cost_usd`). Arden reports no usage, so its tokens and cost stay null. A command wrapper may write the same file. A value left out of that file is null, not zero. A model turn or response with no usage, or one that was cancelled, failed or never answered, makes the process totals null, and a value that is not valid usage makes that field null. The exception is a running cost reported per session: it is already a total, so it stays. The meter marks each call as started before it is sent, so a process killed mid-call, by Overnight, its harness or anything else, leaves null totals. A request the provider refused with a client error is not counted. If any process in a run has no meter, the run's totals are null. Sidecar reads enforce `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, and a byte cap.
+
+The workbench API also serves allowlisted native evidence files (`native.jsonl`, `provider.jsonl`, `usage.json`, `stderr.log`, `.egress.log`, `capture/calls.jsonl`) read-only at `/api/runs/{run_id}/evidence`.
 
 ## Inspect a run
 

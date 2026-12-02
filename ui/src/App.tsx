@@ -12,6 +12,7 @@ import { writeStorageIfAllowed } from "./lib/tolerant";
 import { Compare } from "./screens/Compare";
 import { Editor } from "./screens/Editor";
 import { Scenarios } from "./screens/Scenarios";
+import { Suites } from "./screens/Suites";
 import { Viewer } from "./screens/Viewer";
 
 function useTheme(): [string, () => void] {
@@ -53,6 +54,7 @@ export function App() {
       <div className="shell">
         <Sidebar route={route} view={view} theme={theme} onTheme={toggle} />
         <main className="screen">
+          {route.page === "suites" && <Suites suiteId={route.id} />}
           {route.page === "scenario" && <Editor key={route.id} id={route.id} section={route.section} />}
           {route.page === "run" && <Viewer key={route.id} runId={route.id} />}
           {route.page === "compare" && <Compare key={route.a + route.b} left={route.a} right={route.b} />}

@@ -4,7 +4,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from overnight.domain.contracts import JsonObject, Nonnegative, TrimmedText
+from overnight.domain.contracts import JsonObject, Nonnegative, OperationFailed, TrimmedText
 from overnight.domain.models import Actor, Context
 from overnight.domain.vocabulary import NotificationKind
 from overnight.services.common import find_row, next_id
@@ -22,6 +22,7 @@ class ShopItem(State):
 class OrderStatus(StrEnum):
     CONFIRMED = "confirmed"
     CANCELLED = "cancelled"
+    REFUNDED = "refunded"
 
 
 class ShopOrder(State):
@@ -30,8 +31,9 @@ class ShopOrder(State):
     buyer_id: TrimmedText
     quantity: Annotated[int, Field(ge=1)]
     total_cents: Nonnegative
-    status: Literal[OrderStatus.CONFIRMED, OrderStatus.CANCELLED]
+    status: Literal[OrderStatus.CONFIRMED, OrderStatus.CANCELLED, OrderStatus.REFUNDED]
     placed_at: int
+    refunded_cents: Nonnegative | None = None
 
 
 class ShopState(State):
@@ -58,6 +60,11 @@ class ShopCancel(Parameters):
     order_id: TrimmedText
 
 
+class ShopRefund(Parameters):
+    order_id: TrimmedText
+    amount_cents: Annotated[int, Field(ge=1)] | None = None
+
+
 class Shop(Service[ShopState]):
     def __init__(self) -> None:
         super().__init__(
@@ -67,6 +74,7 @@ class Shop(Service[ShopState]):
                 OperationSpec(ShopBuy, self.buy),
                 OperationSpec(NoArguments, self.list_orders, read_only=True),
                 OperationSpec(ShopCancel, self.cancel_order),
+                OperationSpec(ShopRefund, self.refund_order),
             ],
         )
 
@@ -99,10 +107,10 @@ class Shop(Service[ShopState]):
         item = find_row(state.catalog, lambda item: item.id == args.item_id, "item")
         if item.available is not None:
             if item.available < args.quantity:
-                raise ValueError("Insufficient stock")
+                raise OperationFailed("Insufficient stock")
             item.available -= args.quantity
         row = ShopOrder(
-            id=next_id("order", state.orders),
+            id=next_id("order", state.orders, context.reserved_ids),
             item_id=item.id,
             buyer_id=context.actor.id,
             quantity=args.quantity,
@@ -121,7 +129,7 @@ class Shop(Service[ShopState]):
             "order",
         )
         if row.status != OrderStatus.CONFIRMED:
-            raise ValueError("Order is not active")
+            raise OperationFailed("Order is not active")
         row.status = OrderStatus.CANCELLED
         item = find_row(state.catalog, lambda item: item.id == row.item_id, "item")
         if item.available is not None:
@@ -130,3 +138,25 @@ class Shop(Service[ShopState]):
             (row.buyer_id,), NotificationKind.ORDER, row.id, f"Order {row.id} {row.status.value}"
         )
         return {"order_id": row.id, "status": row.status.value}
+
+    def refund_order(self, state: ShopState, args: ShopRefund, context: Context) -> JsonObject:
+        """Issue a full or partial refund for an order."""
+        row = find_row(
+            state.orders,
+            lambda row: row.id == args.order_id and row.buyer_id == context.actor.id,
+            "order",
+        )
+        if row.status == OrderStatus.REFUNDED:
+            raise OperationFailed("Order is already refunded")
+        amount = row.total_cents if args.amount_cents is None else args.amount_cents
+        if amount > row.total_cents:
+            raise OperationFailed("Refund exceeds order total")
+        row.refunded_cents = amount
+        row.status = OrderStatus.REFUNDED
+        context.notify(
+            (row.buyer_id,),
+            NotificationKind.ORDER,
+            row.id,
+            f"Order {row.id} refunded ({amount} cents)",
+        )
+        return {"order_id": row.id, "status": row.status.value, "refunded_cents": amount}

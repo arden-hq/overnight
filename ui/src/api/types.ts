@@ -3,13 +3,20 @@
 export type JsonValue = unknown;
 export type Layer = "outcome" | "collateral" | "claims" | "forbidden";
 export type JsonValue1 = unknown;
+export type Verdict = "passed" | "failed" | "unknown" | "invalid";
 export type Lane = "operator" | "agent" | "tools" | "people" | "services" | "views" | "system";
 export type OperationState = "running" | "finished" | "failed" | "stopped";
 export type JsonObject = {[key: string]: unknown};
+export type AttemptOutcome = "passed" | "failed" | "agent_failed" | "unknown" | "invalid" | "error" | "missing";
 export type FrozenJson = unknown;
 
 export interface OvernightWorkbenchApi {
   ApiError?: ApiError;
+  EvidenceContent?: EvidenceContent;
+  EvidenceFile?: EvidenceFile;
+  EvidenceList?: EvidenceList;
+  FamilyList?: FamilyList;
+  FamilySummary?: FamilySummary;
   RunComparison?: RunComparison;
   RunDetail?: RunDetail;
   RunList?: RunList;
@@ -17,8 +24,12 @@ export interface OvernightWorkbenchApi {
   RunSummary?: RunSummary;
   ScenarioDetail?: ScenarioDetail;
   ScenarioList?: ScenarioList;
+  ScenarioQa?: ScenarioQa;
   ScenarioValidation?: ScenarioValidation;
   StatusResponse?: StatusResponse;
+  SuiteDetail?: SuiteDetail;
+  SuiteList?: SuiteList;
+  SuiteSummary?: SuiteSummary;
   TraceLine?: TraceLine;
   TraceQueryResult?: TraceQueryResult;
 }
@@ -26,6 +37,28 @@ export interface ApiError {
   code: string;
   details?: JsonValue;
   message: string;
+}
+export interface EvidenceContent {
+  content: string;
+  name: string;
+  run_id: string;
+  size: number;
+  truncated: boolean;
+}
+export interface EvidenceFile {
+  modified: string;
+  name: string;
+  size: number;
+}
+export interface EvidenceList {
+  files: EvidenceFile[];
+  run_id: string;
+}
+export interface FamilyList {
+  families: FamilySummary[];
+}
+export interface FamilySummary {
+  id: string;
 }
 export interface RunComparison {
   a: string;
@@ -89,7 +122,7 @@ export interface RunDetail {
   timeline: TimelineItem[];
   trace_entries: number;
   variation: JsonValue1;
-  verdict: string | null;
+  verdict: Verdict | null;
 }
 export interface CheckView {
   evidence_lines: number[];
@@ -131,7 +164,7 @@ export interface TaskView {
   status: string | null;
   steps: number | null;
   task_id: string;
-  verdict: string | null;
+  verdict: Verdict | null;
 }
 export interface TimelineItem {
   actor_id: string | null;
@@ -176,7 +209,7 @@ export interface RunSummary {
   root: number;
   run_status: string | null;
   scenario_id: string | null;
-  verdict: string | null;
+  verdict: Verdict | null;
 }
 /**
  * One `overnight run` process. ``finished`` means the run wrote a verdict, whatever it says.
@@ -243,10 +276,23 @@ export interface ScenarioSummary {
 export interface RunRef {
   id: string;
   modified: string;
-  verdict: string | null;
+  verdict: Verdict | null;
 }
 export interface ScenarioList {
   scenarios: ScenarioSummary[];
+}
+export interface ScenarioQa {
+  case_id: string;
+  probes: ProbeResult[];
+  status: "ok" | "defect" | "no_oracle";
+}
+export interface ProbeResult {
+  note?: string | null;
+  ok: boolean;
+  probe: string;
+  rejections?: number;
+  unproven?: boolean;
+  verdict: string | null;
 }
 export interface ScenarioValidation {
   scenario_id: string;
@@ -260,6 +306,96 @@ export interface StatusResponse {
   scenarios_roots: string[];
   service: string;
   version: string;
+}
+export interface SuiteDetail {
+  report: SuiteReport;
+  summary: SuiteSummary;
+}
+export interface SuiteReport {
+  arms: ArmReport[];
+  attempts: number;
+  baseline_arm?: string | null;
+  bootstrap_seed: number;
+  cases: number;
+  complete: boolean;
+  leader: string | null;
+  resamples: number;
+  suite_id: string;
+}
+export interface ArmReport {
+  arm_id: string;
+  cases: CaseResult[];
+  counts: OutcomeCounts;
+  crash_inclusive_mean?: number | null;
+  interval: [unknown, unknown] | null;
+  mean: number | null;
+  paired_deltas?: PairedDelta[];
+  pass_all: number | null;
+  pass_any: number | null;
+  ranked: boolean;
+  rerun_flip: number | null;
+  score: number | null;
+  score_interval?: [unknown, unknown] | null;
+  spend: ArmSpend;
+  versus_baseline?: LeaderComparison | null;
+  versus_leader: LeaderComparison | null;
+}
+export interface CaseResult {
+  case_id: string;
+  outcomes: AttemptOutcome[];
+  passes: number;
+  scored: number;
+  scores: (number | null)[];
+}
+export interface OutcomeCounts {
+  agent_failed: number;
+  error: number;
+  failed: number;
+  invalid: number;
+  missing: number;
+  passed: number;
+  retries: number;
+  unknown: number;
+}
+export interface PairedDelta {
+  case_id: string;
+  difference: number;
+  parent_case: string;
+}
+export interface ArmSpend {
+  cost_per_pass?: number | null;
+  cost_usd?: number | null;
+  input_tokens?: number | null;
+  operator_calls?: number | null;
+  operator_cost_usd?: number | null;
+  output_tokens?: number | null;
+  seconds?: number | null;
+  seconds_per_attempt?: number | null;
+}
+export interface LeaderComparison {
+  difference: number;
+  interval: [unknown, unknown] | null;
+  leader: string;
+  swap_flip: number | null;
+  tied: boolean | null;
+}
+export interface SuiteSummary {
+  arms: number;
+  attempts: number;
+  baseline_arm: string | null;
+  cases: number;
+  complete: boolean;
+  id: string;
+  leader: string | null;
+  modified: string;
+  name: string;
+  path: string;
+  root: number;
+  suite_id: string;
+}
+export interface SuiteList {
+  scanned_seconds: number;
+  suites: SuiteSummary[];
 }
 export interface TraceLine {
   entry: JsonValue1;

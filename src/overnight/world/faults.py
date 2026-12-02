@@ -1,8 +1,14 @@
+import hashlib
 import random
 from collections.abc import Collection, Iterable, Mapping
 
 from overnight.domain.contracts import FaultSpec, Invocation
 from overnight.domain.vocabulary import WILDCARD
+
+
+def _fault_seed(seed: int, fault_id: str) -> int:
+    digest = hashlib.sha256(f"overnight-fault-v1\0{seed}\0{fault_id}".encode()).digest()
+    return int.from_bytes(digest[:8])
 
 
 class FaultPlan:
@@ -11,7 +17,7 @@ class FaultPlan:
     ) -> None:
         self.specs = tuple(faults)
         self.remaining = {fault.id: fault.remaining for fault in self.specs}
-        self.random = random.Random(seed)
+        self._rngs = {fault.id: random.Random(_fault_seed(seed, fault.id)) for fault in self.specs}
         if len(self.remaining) != len(self.specs):
             raise ValueError("fault IDs must be unique and nonempty")
         if any(fault.service_id not in operations for fault in self.specs):
@@ -28,7 +34,9 @@ class FaultPlan:
                 continue
             if not _active_at(fault, now):
                 continue
-            if self.random.random() < fault.probability:
+            if fault.probability <= 0.0:
+                continue
+            if fault.probability >= 1.0 or self._rngs[fault.id].random() < fault.probability:
                 self.remaining[fault.id] -= 1
                 return fault
         return None

@@ -15,7 +15,8 @@ from starlette.routing import Route
 from overnight.adapters.http import serve_http
 from overnight.domain.contracts import Contract, Fact, JsonObject, TrimmedText
 
-NATIVE_CONTEXT_KEY = "arden/execution"
+NATIVE_CONTEXT_KEY = "overnight/execution"
+LEGACY_NATIVE_CONTEXT_KEY = "arden/execution"
 
 
 class TrustedToolContext(Fact):
@@ -72,7 +73,11 @@ class WorldToolServer:
                     name=op.name,
                     description=op.description,
                     inputSchema=op.input_schema,
-                    _meta={NATIVE_CONTEXT_KEY: True} if self.identity_required else None,
+                    _meta=(
+                        {NATIVE_CONTEXT_KEY: True, LEGACY_NATIVE_CONTEXT_KEY: True}
+                        if self.identity_required
+                        else None
+                    ),
                     annotations=types.ToolAnnotations(readOnlyHint=op.read_only),
                 )
                 for op in operations
@@ -83,7 +88,12 @@ class WorldToolServer:
             if name not in catalog:
                 raise ValueError("unknown operation")
             meta = server.request_context.meta
-            raw = None if meta is None else meta.model_dump().get(NATIVE_CONTEXT_KEY)
+            raw = None
+            if meta is not None:
+                dumped = meta.model_dump()
+                raw = dumped.get(NATIVE_CONTEXT_KEY)
+                if raw is None:
+                    raw = dumped.get(LEGACY_NATIVE_CONTEXT_KEY)
             context = None if raw is None else TrustedToolContext.model_validate(raw)
             if self.identity_required and context is None:
                 raise ValueError("trusted invocation identity is required")

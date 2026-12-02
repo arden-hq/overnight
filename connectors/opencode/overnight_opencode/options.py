@@ -3,7 +3,12 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
-from overnight.adapters.provider import Provider
+from overnight.adapters.provider import (
+    DEFAULT_INPUT_USD_PER_MILLION,
+    DEFAULT_MODEL,
+    DEFAULT_OUTPUT_USD_PER_MILLION,
+    Provider,
+)
 from overnight.adapters.provider_relay import RequestBudget
 from overnight.domain.contracts import Contract
 
@@ -19,9 +24,10 @@ class NativeProfile(Contract):
 class OpenCodeOptions(RequestBudget):
     runtime: Path = Field(strict=False)
     provider: Provider = "openrouter"
-    model: str = "overnight/openai/gpt-6-luna"
-    input_usd_per_million: float = Field(default=0.2, gt=0)
-    output_usd_per_million: float = Field(default=0.75, gt=0)
+    api: Literal["responses", "chat"] = "responses"
+    model: str = f"overnight/{DEFAULT_MODEL}"
+    input_usd_per_million: float = Field(default=DEFAULT_INPUT_USD_PER_MILLION, ge=0)
+    output_usd_per_million: float = Field(default=DEFAULT_OUTPUT_USD_PER_MILLION, ge=0)
     native: NativeProfile = Field(default_factory=NativeProfile)
 
     @field_validator("model")

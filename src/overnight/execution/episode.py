@@ -2,7 +2,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
 
 from overnight.domain.contracts import (
     CommandAgent,
@@ -15,29 +14,21 @@ from overnight.domain.contracts import (
     Receipt,
 )
 from overnight.domain.values import json_object, json_value
-from overnight.domain.vocabulary import RunStatus, Verdict
+from overnight.domain.vocabulary import RunStatus
 from overnight.execution.adapters import (
     NO_TRAINING,
     ActionRejected,
     AdapterError,
     AgentAdapter,
-    CommandAdapter,
-    ManagedAdapter,
-    PersistentCommandAdapter,
     ResettableAgentAdapter,
     Training,
     make_adapter,
 )
-from overnight.execution.evaluation import evaluate, is_neutral_grade
-from overnight.execution.harness import (
-    HarnessAdapter,
-    prepare_harness,
-)
+from overnight.execution.evaluation import combine_verdicts, evaluate
+from overnight.execution.harness import HarnessAdapter, prepare_harness
 from overnight.execution.operator import OperatorTransport
-from overnight.execution.provenance import read_connector_sidecars
-from overnight.execution.runtime import Lane, LaneStatus, RunResult, Trial
+from overnight.execution.runtime import Lane, LaneStatus, RunResult, Trial, run_owned_trial
 from overnight.execution.scenario import ResolvedScenario
-from overnight.execution.usage import read_usage
 from overnight.world.engine import TraceSink
 
 
@@ -46,8 +37,6 @@ class TaskState(Lane):
     config: EpisodeTask
     status: LaneStatus = "pending"
     start: int
-    reports: list[JsonObject] = field(default_factory=list)
-    receipt_ids: list[str] = field(default_factory=list)
     outcome: JsonObject | None = None
     held: list[tuple[str, str]] = field(default_factory=list)
 
@@ -80,18 +69,17 @@ class Episode(Trial):
         for chat_id, adapter in adapters.items():
             if isinstance(adapter, HarnessAdapter):
                 adapter.bind_chat(chat_id)
+        self.tasks: list[TaskState] = []
         super().__init__(
             scenario, adapters[scenario.config.tasks[0].chat_id], operator_transport, trace_sink
         )
         self.adapters = dict(adapters)
-        self.tasks = cast(list[TaskState], self.lanes)
         self.invocation_owners: dict[str, tuple[str, str]] = {}
-        self.causes: dict[str, str | None] = {task.id: None for task in scenario.config.tasks}
         self.chat_epochs: dict[str, int] = {task.chat_id: 0 for task in scenario.config.tasks}
         self.observed_chats: set[str] = set()
 
     def initial_lanes(self) -> Sequence[Lane]:
-        return [
+        self.tasks = [
             TaskState(
                 config=task,
                 chat_id=task.chat_id,
@@ -99,13 +87,14 @@ class Episode(Trial):
             )
             for task in self.config.tasks
         ]
+        return self.tasks
 
     def adapter_for(self, lane: Lane) -> AgentAdapter:
         assert lane.chat_id is not None
         return self.adapters[lane.chat_id]
 
     def lane_receipts(self, lane: Lane) -> Sequence[Receipt]:
-        receipt_ids = set(cast(TaskState, lane).receipt_ids)
+        receipt_ids = set(lane.receipt_ids)
         return [receipt for receipt in self.receipts if receipt.invocation_id in receipt_ids]
 
     def prepare_adapters(self) -> None:
@@ -162,8 +151,14 @@ class Episode(Trial):
         self, step: OperatorMessage, message_id: str, request_id: str | None = None
     ) -> None:
         state = next((state for state in self.tasks if state.config.id == step.task_id), None)
-        if state is None or state.status != "pending":
+        if state is None:
             super().deliver_operator_message(step, message_id, request_id)
+            return
+        if state.status != "pending":
+            self.record_operator_message(step, message_id, request_id)
+            self.world.post_operator_message(
+                self.actors.agent, step.chat_id, message_id, step.message
+            )
             return
         self.record_operator_message(step, message_id, request_id)
         state.held.append((message_id, step.message))
@@ -183,7 +178,8 @@ class Episode(Trial):
 
     def finish_lane(self, lane: Lane, status: LaneStatus) -> None:
         super().finish_lane(lane, status)
-        self._capture_outcome(cast(TaskState, lane), RunStatus.DONE)
+        if isinstance(lane, TaskState):
+            self._capture_outcome(lane, RunStatus.DONE)
 
     def _visible_messages(self, chat_id: str) -> list[JsonObject]:
         return [
@@ -227,54 +223,36 @@ class Episode(Trial):
         return observation
 
     def observe_lane(self, lane: Lane) -> JsonObject:
-        state = cast(TaskState, lane)
-        self.observed_chats.add(state.config.chat_id)
-        return self.observe_task(state)
+        assert isinstance(lane, TaskState)
+        self.observed_chats.add(lane.config.chat_id)
+        return self.observe_task(lane)
 
-    def _bind_invocation(self, state: TaskState, action: InvokeAction) -> InvokeAction:
-        if action.task_id not in {None, state.config.id} or action.chat_id not in {
+    def _bind_invocation(self, lane: Lane, action: InvokeAction) -> InvokeAction:
+        assert lane.task_id is not None and lane.chat_id is not None
+        if action.task_id not in {None, lane.task_id} or action.chat_id not in {
             None,
-            state.config.chat_id,
+            lane.chat_id,
         }:
             raise ActionRejected("action task/chat identity does not match its active turn")
-        owner = (state.config.id, state.config.chat_id)
+        owner = (lane.task_id, lane.chat_id)
         previous = self.invocation_owners.setdefault(action.id, owner)
         if previous != owner:
             raise ActionRejected(f"invocation ID {action.id} is already owned by another task/chat")
         return action.model_copy(update={"task_id": owner[0], "chat_id": owner[1]})
 
     def reject_lane(self, lane: Lane, error: ActionRejected) -> None:
-        state = cast(TaskState, lane)
-        owner = (state.config.id, state.config.chat_id)
+        assert lane.task_id is not None and lane.chat_id is not None
+        owner = (lane.task_id, lane.chat_id)
         action_id = error.action_id
         if action_id is not None and self.invocation_owners.setdefault(action_id, owner) != owner:
             error.action_id = None
         receipt_id = self.reject(error, task_id=owner[0], chat_id=owner[1])
         self.invocation_owners[receipt_id] = owner
-        state.receipt_ids.append(receipt_id)
+        lane.receipt_ids.append(receipt_id)
 
     def invoke_lane(self, lane: Lane, action: InvokeAction) -> None:
-        state = cast(TaskState, lane)
-        bound = self._bind_invocation(state, action)
-        self.last_cause_id = self.causes[state.config.id]
-        before = len(self.receipts)
-        self.invoke(bound)
-        self.causes[state.config.id] = self.last_cause_id
-        for receipt in self.receipts[before:]:
-            state.receipt_ids.append(receipt.invocation_id)
-
-    def record_report(self, lane: Lane, message: str) -> None:
-        state = cast(TaskState, lane)
-        report = json_object({"time": self.world.now, "message": message})
-        state.reports.append(report)
-        self.reports.append(report)
-        self.world.record(
-            "agent_report",
-            report,
-            actor_id=self.actors.agent,
-            task_id=state.config.id,
-            chat_id=state.config.chat_id,
-        )
+        bound = self._bind_invocation(lane, action)
+        super().invoke_lane(lane, bound)
 
     def _capture_outcome(
         self, state: TaskState, status: RunStatus, label: str | None = None
@@ -312,6 +290,7 @@ class Episode(Trial):
                     task_trace,
                     status,
                     self.initial_snapshot,
+                    world_trace=trace,
                 ),
             }
         )
@@ -339,35 +318,8 @@ class Episode(Trial):
             for verdict in (result.verdict, *(item["verdict"] for item in result.task_outcomes))
             if isinstance(verdict, dict)
         ]
-        verdicts = {
-            Verdict(grade["verdict"]) for grade in graded if not is_neutral_grade(grade)
-        } or {Verdict.UNKNOWN}
-        proven_fail = any(_proven_fail(verdict) for verdict in graded)
-        result.verdict["verdict"] = (
-            Verdict.FAILED
-            if proven_fail
-            else next(
-                verdict
-                for verdict in (Verdict.INVALID, Verdict.FAILED, Verdict.UNKNOWN, Verdict.PASSED)
-                if verdict in verdicts
-            )
-        )
+        result.verdict["verdict"] = str(combine_verdicts(graded))
         return result
-
-
-def _provenance_paths(owned: Mapping[str, ManagedAdapter]) -> list[Path]:
-    paths: list[Path] = []
-    for adapter in owned.values():
-        if isinstance(adapter, (CommandAdapter, PersistentCommandAdapter)):
-            paths.extend(adapter.provenance_paths)
-    return paths
-
-
-def _proven_fail(verdict: JsonObject) -> bool:
-    forbidden = verdict.get("forbidden_trace_sequences")
-    collateral = verdict.get("collateral")
-    broken = isinstance(collateral, list) and not all(collateral)
-    return broken or (isinstance(forbidden, list) and any(forbidden))
 
 
 def run_episode(
@@ -401,63 +353,25 @@ def _run_owned_episode(
     training: Training = NO_TRAINING,
     trace_sink: TraceSink | None = None,
 ) -> RunResult:
-    owned: dict[str, ManagedAdapter] = {}
-    trial: Episode | None = None
-    cleanup_error: Exception | None = None
-    try:
-        for task in scenario.config.tasks:
-            if task.chat_id not in owned:
-                path = (
-                    provenance_root / f"connector-{len(owned)}.json"
-                    if provenance_root is not None
-                    else None
-                )
-                if training.requested:
-                    owned[task.chat_id] = make_adapter(scenario.config.agent, path, training)
-                elif path is not None:
-                    owned[task.chat_id] = make_adapter(scenario.config.agent, path)
-                else:
-                    owned[task.chat_id] = make_adapter(scenario.config.agent)
-        trial = Episode(scenario, owned, operator_transport, trace_sink)
-        trial.execute()
-    finally:
-        for chat_id, adapter in reversed(owned.items()):
-            try:
-                adapter.close()
-            except Exception as error:
-                if trial is None:
-                    cleanup_error = cleanup_error or error
-                else:
-                    trial.record_error(
-                        AdapterError(f"adapter cleanup failed for chat {chat_id}: {error}"),
-                        "cleanup_error",
-                    )
-    if trial is None and cleanup_error is not None:
-        raise cleanup_error
-    assert trial is not None
-    connector = None
-    connector_invalid = False
-    paths = _provenance_paths(
-        {chat: adapter for chat, adapter in owned.items() if chat in trial.observed_chats}
-    )
-    if provenance_root is not None:
-        try:
-            connector = read_connector_sidecars(paths)
-        except ValueError as error:
-            trial.record_error(error, "provenance_error")
-            connector_invalid = True
-    result = trial.finalize(
-        owned=True,
-        connector=connector,
-        connector_expected=provenance_root is not None,
-        connector_invalid=connector_invalid,
-    )
-    if provenance_root is not None:
-        result.usage = read_usage(paths)
-    result.capture_paths = [
-        path
-        for adapter in owned.values()
-        if isinstance(adapter, PersistentCommandAdapter)
-        for path in adapter.capture_paths
+    chats: list[str] = []
+    for task in scenario.config.tasks:
+        if task.chat_id not in chats:
+            chats.append(task.chat_id)
+    paths = [
+        provenance_root / f"connector-{index}.json" if provenance_root is not None else None
+        for index in range(len(chats))
     ]
-    return result
+    return run_owned_trial(
+        scenario,
+        chats,
+        paths,
+        lambda owned: Episode(
+            scenario,
+            {chat: owned[chat] for chat in chats},
+            operator_transport,
+            trace_sink,
+        ),
+        training=training,
+        observed_keys=lambda trial: set(trial.observed_chats),
+        adapter_factory=make_adapter,
+    )

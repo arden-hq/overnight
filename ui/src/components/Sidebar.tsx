@@ -56,7 +56,7 @@ export function Sidebar({ route, view, theme, onTheme }: { route: Route; view: S
   useEffect(() => {
     writeStorageIfAllowed("overnight-sidebar", collapsed ? "collapsed" : "open");
   }, [collapsed]);
-  const { scenarios, runs } = useCatalog();
+  const { scenarios, runs, suites } = useCatalog();
   const runningId = useRunningRunId();
   const peek = usePeek();
   const recent = useRecent();
@@ -109,6 +109,7 @@ export function Sidebar({ route, view, theme, onTheme }: { route: Route; view: S
               {VIEWS.map((v) => (
                 <Item key={v.id} href={viewHref(v)} icon={<Icon name={VIEW_ICON[v.id]} />} label={v.label} on={viewOn(v)} collapsed={collapsed} trailing={<span className="snav-count">{count(v)}</span>} />
               ))}
+              <Item href={href.suites()} icon={<Icon name="checks" />} label="Suites" on={false} collapsed={collapsed} trailing={<span className="snav-count">{suites.length}</span>} />
             </div>
             {!collapsed && (
               <>
@@ -130,6 +131,7 @@ export function Sidebar({ route, view, theme, onTheme }: { route: Route; view: S
         ) : (
           <div className="snav-group">
             <Item href="#/scenarios" icon={<Icon name="records" />} label="All scenarios" collapsed={collapsed} />
+            <Item href={href.suites()} icon={<Icon name="checks" />} label="Suites" on={route.page === "suites"} collapsed={collapsed} trailing={<span className="snav-count">{suites.length}</span>} />
           </div>
         )}
 

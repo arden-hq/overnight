@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -49,6 +49,7 @@ from overnight.execution.adapters import (
     AgentAdapter,
     AgentBehaviorError,
     CommandAdapter,
+    ManagedAdapter,
     PersistentCommandAdapter,
     Training,
     describe_failure,
@@ -177,6 +178,9 @@ class Lane:
     status: LaneStatus = "active"
     block: Block | None = None
     steps: int = 0
+    cause_id: str | None = None
+    receipt_ids: list[str] = field(default_factory=list)
+    reports: list[JsonObject] = field(default_factory=list)
 
     @property
     def task_id(self) -> str | None:
@@ -542,12 +546,24 @@ class Trial:
                 self.waiting.remove(invocation_id)
 
     def invoke_lane(self, lane: Lane, action: InvokeAction) -> None:
+        self.last_cause_id = lane.cause_id
+        before = len(self.receipts)
         self.invoke(action)
+        lane.cause_id = self.last_cause_id
+        for receipt in self.receipts[before:]:
+            lane.receipt_ids.append(receipt.invocation_id)
 
     def record_report(self, lane: Lane, message: str) -> None:
         report: JsonObject = {"time": self.world.now, "message": message}
+        lane.reports.append(report)
         self.reports.append(report)
-        self.world.record("agent_report", report, actor_id=self.actors.agent)
+        self.world.record(
+            "agent_report",
+            report,
+            actor_id=self.actors.agent,
+            task_id=lane.task_id,
+            chat_id=lane.chat_id,
+        )
 
     def latest_receipt(self, lane: Lane) -> Receipt | None:
         receipts = self.lane_receipts(lane)
@@ -919,6 +935,7 @@ def run_scenario(
     operator_transport: OperatorTransport | None = None,
     capture: bool = False,
     policy_port: int | None = None,
+    withheld_env: frozenset[str] = frozenset(),
     trace_sink: TraceSink | None = None,
 ) -> RunResult:
     """Run and grade a scenario, closing only adapters created by this function.
@@ -930,7 +947,7 @@ def run_scenario(
     ``agent_folder``. ``policy_port`` (training only) lets a contained agent reach that one port
     of the host, where the trainer serves its policy, at ``policy_url``. ``trace_sink`` receives
     each trace entry as the world records it, so the caller can persist a run in progress."""
-    training = Training(capture, policy_port)
+    training = Training(capture, policy_port, withheld_env)
     if training.requested and (agent_folder is None or adapter is not None or adapters is not None):
         raise AdapterError("training needs an agent folder and adapters this run creates")
     if scenario.config.tasks:
@@ -974,40 +991,82 @@ def run_scenario(
     return _run_owned(scenario, None, operator_transport, trace_sink=trace_sink)
 
 
-def _run_owned(
+def _create_owned_adapter(
     scenario: ResolvedScenario,
     provenance_path: Path | None,
-    operator_transport: OperatorTransport | None,
+    training: Training,
+    factory: Callable[..., ManagedAdapter] | None = None,
+) -> ManagedAdapter:
+    builder = make_adapter if factory is None else factory
+    if training.requested or training.withheld_env:
+        return builder(scenario.config.agent, provenance_path, training)
+    if provenance_path is not None:
+        return builder(scenario.config.agent, provenance_path)
+    return builder(scenario.config.agent)
+
+
+def _provenance_paths_for(
+    adapters: Sequence[ManagedAdapter], fallback_paths: Sequence[Path]
+) -> list[Path]:
+    paths: list[Path] = []
+    for index, adapter in enumerate(adapters):
+        if isinstance(adapter, (CommandAdapter, PersistentCommandAdapter)):
+            paths.extend(adapter.provenance_paths)
+        elif index < len(fallback_paths):
+            paths.append(fallback_paths[index])
+    return paths
+
+
+def run_owned_trial[T: Trial](
+    scenario: ResolvedScenario,
+    keys: Sequence[str | None],
+    provenance_paths: Sequence[Path | None],
+    build_trial: Callable[[dict[str | None, ManagedAdapter]], T],
+    *,
     training: Training = NO_TRAINING,
-    trace_sink: TraceSink | None = None,
+    observed_keys: Callable[[T], set[str | None]] | None = None,
+    adapter_factory: Callable[..., ManagedAdapter] | None = None,
 ) -> RunResult:
-    if training.requested:
-        owned = make_adapter(scenario.config.agent, provenance_path, training)
-    elif provenance_path is not None:
-        owned = make_adapter(scenario.config.agent, provenance_path)
-    else:
-        owned = make_adapter(scenario.config.agent)
-    trial: Trial | None = None
+    """Create, execute, close, and collect sidecar evidence for owned adapters."""
+    owned: dict[str | None, ManagedAdapter] = {}
+    trial: T | None = None
+    cleanup_error: Exception | None = None
     try:
-        trial = Trial(scenario, owned, operator_transport, trace_sink)
+        for key, path in zip(keys, provenance_paths, strict=True):
+            owned[key] = _create_owned_adapter(scenario, path, training, adapter_factory)
+        trial = build_trial(owned)
         trial.execute()
     finally:
-        try:
-            owned.close()
-        except Exception as error:
-            if trial is None:
-                raise
-            trial.record_error(error, "cleanup_error")
+        for key, adapter in reversed(owned.items()):
+            try:
+                adapter.close()
+            except Exception as error:
+                if trial is None:
+                    cleanup_error = cleanup_error or error
+                else:
+                    detail = (
+                        f"adapter cleanup failed for chat {key}: {error}" if key else str(error)
+                    )
+                    trial.record_error(
+                        AdapterError(detail) if key else error,
+                        "cleanup_error",
+                    )
+    if trial is None and cleanup_error is not None:
+        raise cleanup_error
     assert trial is not None
+    expected = any(path is not None for path in provenance_paths)
+    active_keys = observed_keys(trial) if observed_keys is not None else set(owned)
+    active_adapters = [adapter for key, adapter in owned.items() if key in active_keys]
+    active_fallbacks = [
+        path
+        for key, path in zip(keys, provenance_paths, strict=True)
+        if key in active_keys and path is not None
+    ]
+    paths = _provenance_paths_for(active_adapters, active_fallbacks)
     connector = None
     connector_invalid = False
-    if provenance_path is not None:
+    if expected:
         try:
-            paths = (
-                owned.provenance_paths
-                if isinstance(owned, (CommandAdapter, PersistentCommandAdapter))
-                else [provenance_path]
-            )
             connector = read_connector_sidecars(paths)
         except ValueError as error:
             trial.record_error(error, "provenance_error")
@@ -1015,13 +1074,38 @@ def _run_owned(
     result = trial.finalize(
         owned=True,
         connector=connector,
-        connector_expected=provenance_path is not None,
+        connector_expected=expected,
         connector_invalid=connector_invalid,
     )
-    if provenance_path is not None and isinstance(
-        owned, (CommandAdapter, PersistentCommandAdapter)
-    ):
-        result.usage = read_usage(owned.provenance_paths)
-    if isinstance(owned, PersistentCommandAdapter):
-        result.capture_paths = list(owned.capture_paths)
+    if expected:
+        usage_paths = [
+            path
+            for adapter in active_adapters
+            if isinstance(adapter, (CommandAdapter, PersistentCommandAdapter))
+            for path in adapter.provenance_paths
+        ]
+        if usage_paths or observed_keys is not None:
+            result.usage = read_usage(usage_paths)
+    result.capture_paths = [
+        path
+        for adapter in owned.values()
+        if isinstance(adapter, PersistentCommandAdapter)
+        for path in adapter.capture_paths
+    ]
     return result
+
+
+def _run_owned(
+    scenario: ResolvedScenario,
+    provenance_path: Path | None,
+    operator_transport: OperatorTransport | None,
+    training: Training = NO_TRAINING,
+    trace_sink: TraceSink | None = None,
+) -> RunResult:
+    return run_owned_trial(
+        scenario,
+        [None],
+        [provenance_path],
+        lambda owned: Trial(scenario, owned[None], operator_transport, trace_sink),
+        training=training,
+    )

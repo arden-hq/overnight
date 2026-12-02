@@ -10,6 +10,9 @@ from overnight.domain.contracts import (
     Names,
     NonemptyNames,
     NonemptySortedNames,
+    Omittable,
+    OmittableSortedNames,
+    OperationFailed,
     SortedNames,
     TrimmedBody,
     TrimmedText,
@@ -35,6 +38,7 @@ class MailMessage(State):
     body: TrimmedBody
     date: int
     draft: bool = False
+    in_reply_to: TrimmedText | None = None
     deleted_for: Names = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -69,6 +73,14 @@ class MailDraft(Parameters):
     cc: SortedNames = Field(default_factory=list)
     subject: TrimmedText
     body: TrimmedBody
+    in_reply_to: TrimmedText | None = None
+
+
+class MailDraftUpdate(IdArgument):
+    to: OmittableSortedNames = Field(default_factory=lambda: None)
+    cc: OmittableSortedNames = Field(default_factory=lambda: None)
+    subject: Omittable[TrimmedText] = Field(default_factory=lambda: None)
+    body: Omittable[TrimmedBody] = Field(default_factory=lambda: None)
 
 
 class MailSend(MailDraft):
@@ -91,11 +103,11 @@ def _public_mail(row: MailMessage) -> JsonObject:
     return row.model_dump(mode="json", by_alias=True, exclude_unset=True, exclude={"deleted_for"})
 
 
-def _deletable_inbox(message_id: str, actor_id: str, row: MailMessage) -> bool:
+def _deletable_mail(message_id: str, actor_id: str, row: MailMessage) -> bool:
     return (
         row.id == message_id
         and _mail_visible(row, actor_id)
-        and (actor_id in row.to or actor_id in row.cc)
+        and (actor_id in row.to or actor_id in row.cc or actor_id == row.sender)
     )
 
 
@@ -118,6 +130,8 @@ class Mail(Service[MailState]):
                 OperationSpec(IdArgument, self.read_message, read_only=True),
                 OperationSpec(MailSend, self.send_message),
                 OperationSpec(MailDraft, self.save_draft),
+                OperationSpec(MailDraftUpdate, self.update_draft),
+                OperationSpec(IdArgument, self.send_draft),
                 OperationSpec(MailDelete, self.delete_messages),
             ],
         )
@@ -172,7 +186,7 @@ class Mail(Service[MailState]):
         self, state: MailState, args: MailDraft, context: Context, *, draft: bool
     ) -> JsonObject:
         fields = {
-            "id": next_id("mail", state.messages),
+            "id": next_id("mail", state.messages, context.reserved_ids),
             "from": context.actor.id,
             "to": args.to,
             "cc": args.cc,
@@ -182,6 +196,8 @@ class Mail(Service[MailState]):
         }
         if draft:
             fields["draft"] = True
+        if args.in_reply_to is not None:
+            fields["in_reply_to"] = args.in_reply_to
         row = MailMessage.model_validate(fields)
         state.messages = [*state.messages, row]
         return {"id": row.id, "sent": not draft}
@@ -201,12 +217,46 @@ class Mail(Service[MailState]):
         """Save an unsent draft as the calling actor."""
         return self._create_message(state, args, context, draft=True)
 
+    def update_draft(self, state: MailState, args: MailDraftUpdate, context: Context) -> JsonObject:
+        """Edit an unsent draft owned by the calling actor."""
+        row = find_row(
+            state.messages,
+            lambda item: item.id == args.id and item.draft and item.sender == context.actor.id,
+            "draft",
+        )
+        updates = args.model_dump(exclude={"id"}, exclude_unset=True)
+        for key in ("to", "cc"):
+            if key in updates:
+                validate_participants(updates[key], context.actors, key)
+        updated = row.model_copy(update={**updates, "date": context.now})
+        state.messages = [updated if item.id == row.id else item for item in state.messages]
+        return {"id": row.id, "updated": True}
+
+    def send_draft(self, state: MailState, args: IdArgument, context: Context) -> JsonObject:
+        """Send an owned draft, requiring at least one recipient."""
+        row = find_row(
+            state.messages,
+            lambda item: item.id == args.id and item.draft and item.sender == context.actor.id,
+            "draft",
+        )
+        if not row.to:
+            raise OperationFailed("draft requires at least one recipient before sending")
+        sent = row.model_copy(update={"draft": False, "date": context.now})
+        state.messages = [sent if item.id == row.id else item for item in state.messages]
+        context.notify(
+            [*sent.to, *sent.cc],
+            NotificationKind.MAIL,
+            sent.id,
+            f"New mail from {context.actor.id}: {sent.subject}",
+        )
+        return {"id": sent.id, "sent": True}
+
     def delete_messages(self, state: MailState, args: MailDelete, context: Context) -> JsonObject:
-        """Remove inbox mail from the caller's view."""
+        """Remove visible inbox, sent, or owned draft mail from the caller's view."""
         distinct(args.ids, "mail deletion")
         actor_id = context.actor.id
         messages_to_delete = [
-            find_row(state.messages, partial(_deletable_inbox, message_id, actor_id), "inbox mail")
+            find_row(state.messages, partial(_deletable_mail, message_id, actor_id), "mail")
             for message_id in args.ids
         ]
         for message in messages_to_delete:

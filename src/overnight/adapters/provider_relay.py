@@ -33,7 +33,17 @@ from typing import Any, Literal
 
 import httpx
 from httpx_sse import EventSource
-from pydantic import Field, JsonValue, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictInt,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.requests import Request
@@ -109,7 +119,9 @@ ALLOWED_REQUEST_FIELDS: dict[Api, frozenset[str]] = {
 # and act outside the world.
 LOCAL_TOOL_TYPES = frozenset({"function", "custom"})
 # A short URL or file ID can stand for many billed tokens, so the byte bound covers text only.
-MEDIA_TYPES = frozenset({"image_url", "input_image", "input_file", "input_audio", "file"})
+MEDIA_TYPES = frozenset(
+    {"image_url", "input_image", "input_file", "input_audio", "file", "file_url"}
+)
 
 
 UNREQUESTED_ENGINE_FIELDS = frozenset({"prompt_token_ids", "prompt_logprobs", "kv_transfer_params"})
@@ -199,43 +211,79 @@ def _append(capture: Path, entry: CapturedCall | UnansweredCall) -> None:
         output.write(entry.model_dump_json() + "\n")
 
 
+class _RawLogprob(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    token: str | None = None
+    logprob: float | None = None
+
+    @field_validator("logprob", mode="before")
+    @classmethod
+    def _reject_bool(cls, value: object) -> object:
+        return None if isinstance(value, bool) else value
+
+
+class _RawLogprobs(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    content: list[_RawLogprob] | None = None
+
+
+class _RawChoice(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    token_ids: list[StrictInt] | None = None
+    logprobs: _RawLogprobs | None = None
+    finish_reason: str | None = None
+
+
+class _RawCompletion(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = None
+    prompt_token_ids: list[StrictInt] | None = None
+    choices: list[_RawChoice] = Field(default_factory=list)
+
+
+def _token_ids_align(entries: list[_RawLogprob], tokens: list[int]) -> bool:
+    if len(entries) != len(tokens):
+        return False
+    for entry, token_id in zip(entries, tokens, strict=True):
+        if entry.token and entry.token.startswith("token_id:"):
+            suffix = entry.token.removeprefix("token_id:")
+            if not suffix.isdigit() or int(suffix) != token_id:
+                return False
+    return True
+
+
 def _captured_call(request: int, completion: JsonObject) -> CapturedCall | None:
-    choices = completion.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        return None
-    choice = choices[0]
-    logprobs = choice.get("logprobs")
-    content = logprobs.get("content") if isinstance(logprobs, dict) else None
-    values = (
-        [entry.get("logprob") if isinstance(entry, dict) else None for entry in content]
-        if isinstance(content, list)
-        else []
-    )
-    identifier = completion.get("id")
-    reason = choice.get("finish_reason")
-    tokens = choice.get("token_ids")
-    floats = [
-        float(value)
-        for value in values
-        if isinstance(value, int | float) and not isinstance(value, bool)
-    ]
-    complete = (
-        isinstance(tokens, list) and len(floats) == len(values) == len(tokens) and bool(values)
-    )
     try:
-        return CapturedCall.model_validate(
-            {
-                "request": request,
-                "generation_id": identifier if isinstance(identifier, str) else None,
-                "prompt_token_ids": completion.get("prompt_token_ids"),
-                "completion_token_ids": tokens,
-                "logprobs": "returned"
-                if complete
-                else ("incomplete" if values else "not_returned"),
-                "completion_logprobs": floats if complete else None,
-                "finish_reason": reason if isinstance(reason, str) else None,
-            }
-        )
+        parsed = _RawCompletion.model_validate(completion)
+    except ValidationError:
+        return None
+    if len(parsed.choices) != 1:
+        return None
+    choice = parsed.choices[0]
+    entries = choice.logprobs.content if choice.logprobs and choice.logprobs.content else []
+    floats = [entry.logprob for entry in entries if entry.logprob is not None]
+    tokens = choice.token_ids
+    complete = (
+        tokens is not None
+        and bool(entries)
+        and len(floats) == len(entries)
+        and _token_ids_align(entries, tokens)
+    )
+    payload: dict[str, object] = {
+        "request": request,
+        "generation_id": parsed.id,
+        "prompt_token_ids": parsed.prompt_token_ids,
+        "completion_token_ids": tokens,
+        "logprobs": "returned" if complete else ("incomplete" if entries else "not_returned"),
+        "completion_logprobs": floats if complete else None,
+        "finish_reason": choice.finish_reason,
+    }
+    try:
+        return CapturedCall.model_validate(payload)
     except ValidationError:
         return None
 
@@ -291,18 +339,23 @@ def _replayed_stream(completion: JsonObject, include_usage: bool) -> Iterator[st
 class RequestBudget(Contract):
     """Per-run request limits and the rates that bound their cost."""
 
-    max_tokens: int = Field(default=2048, ge=1, le=4096)
-    max_requests: int = Field(default=12, ge=1, le=40)
+    max_tokens: int = Field(default=2048, ge=1, le=32768)
+    max_requests: int = Field(default=12, ge=1, le=200)
     max_request_bytes: int = Field(default=262144, ge=1024, le=1048576)
-    input_usd_per_million: float = Field(gt=0)
-    output_usd_per_million: float = Field(gt=0)
-    max_cost_usd: float = Field(default=1, gt=0, le=5)
+    input_usd_per_million: float = Field(ge=0)
+    output_usd_per_million: float = Field(ge=0)
+    max_cost_usd: float = Field(default=1, ge=0, le=50)
+    request_timeout_seconds: float = Field(default=300, gt=0, le=3600)
     capture_timeout_seconds: float = Field(default=540, gt=0, le=3600)
     """How long a captured (non-streamed) call waits for the engine's whole generation. The
     default stays under the 10-minute default timeout of the OpenAI SDK clients harnesses use."""
 
     @model_validator(mode="after")
     def bound_native_requests(self):
+        if self.max_cost_usd == 0 and (
+            self.input_usd_per_million > 0 or self.output_usd_per_million > 0
+        ):
+            raise ValueError("max_cost_usd may be 0 only when token rates are 0")
         bound = self.max_requests * text_request_cost_bound(
             request_bytes=self.max_request_bytes,
             max_output_tokens=self.max_tokens,
@@ -413,6 +466,44 @@ async def _unless_abandoned[T](request: Request, call: Coroutine[Any, Any, T]) -
         await asyncio.gather(answer, gone, return_exceptions=True)
 
 
+class _MeterAttempt:
+    """Explicit lifecycle for one upstream request: open -> client_error | measured | unmeasured."""
+
+    def __init__(self, meter: UsageMeter | None, record: Callable[[JsonObject], None]) -> None:
+        self._meter = meter
+        self._record = record
+        self._state: Literal["open", "client_error", "measured", "unmeasured"] = "open"
+        self._generation_id: JsonValue = None
+        if self._meter is not None:
+            self._meter.begin()
+
+    def record_message(self, api: Api, message: JsonObject) -> None:
+        identifier, usage, tokens = _usage(api, message)
+        if identifier is not None and identifier != self._generation_id:
+            self._generation_id = identifier
+            self._record({"kind": "provider_generation", "id": identifier})
+        if usage is not None:
+            self._record({"kind": "provider_usage", "id": self._generation_id, "usage": usage})
+        if tokens is not None and self._state == "open":
+            self._state = "measured"
+            if self._meter is not None:
+                self._meter.add(*tokens)
+
+    def settle_client_error(self) -> None:
+        if self._state != "open":
+            return
+        self._state = "client_error"
+        if self._meter is not None:
+            self._meter.end()
+
+    def close(self) -> None:
+        if self._state != "open":
+            return
+        self._state = "unmeasured"
+        if self._meter is not None:
+            self._meter.add_unmeasured()
+
+
 class ProviderRelay:
     def __init__(
         self,
@@ -510,18 +601,26 @@ class ProviderRelay:
             url = f"{route.base_url}/responses"
         self.requests += 1
         request_number = self.requests
-        if self.meter is not None:
-            self.meter.begin()
+        attempt = _MeterAttempt(self.meter, self.record)
         try:
             if self.capture is not None:
-                return await self.captured(request, url, payload, request_number, self.capture)
-            return await self.forwarded(request, url, payload, api, request_number)
+                return await self.captured(
+                    request, url, payload, request_number, self.capture, attempt
+                )
+            return await self.forwarded(request, url, payload, api, request_number, attempt)
         except HarnessLeft:
+            attempt.close()
             self.record({"kind": "provider_abandoned", "request": request_number})
             return Response(status_code=499)
 
     async def forwarded(
-        self, request: Request, url: str, payload: JsonObject, api: Api, request_number: int
+        self,
+        request: Request,
+        url: str,
+        payload: JsonObject,
+        api: Api,
+        request_number: int,
+        attempt: _MeterAttempt,
     ):
         try:
             upstream = await _unless_abandoned(
@@ -534,50 +633,68 @@ class ProviderRelay:
                 ),
             )
         except BaseException:
-            if self.meter is not None:
-                self.meter.add_unmeasured()
+            attempt.close()
             raise
         self.record(
             {"kind": "provider_request", "request": request_number, "status": upstream.status_code}
         )
         streamed = "text/event-stream" in upstream.headers.get("content-type", "")
-        if not streamed and self.meter is not None:
-            if upstream.is_client_error:
-                self.meter.end()
-            else:
-                self.meter.add_unmeasured()
+        if streamed:
+            return StreamingResponse(
+                self.stream(upstream, api, attempt),
+                status_code=upstream.status_code,
+                media_type=upstream.headers.get("content-type", "application/json"),
+                background=BackgroundTask(upstream.aclose),
+            )
+        return await self._non_streamed(upstream, api, attempt)
+
+    async def _non_streamed(
+        self, upstream: httpx.Response, api: Api, attempt: _MeterAttempt
+    ) -> Response:
+        if upstream.is_client_error:
+            attempt.settle_client_error()
+        elif upstream.is_success and self.meter is not None:
+            try:
+                raw = await upstream.aread()
+                try:
+                    attempt.record_message(api, request_contract.validate_json(raw))
+                except ValidationError:
+                    pass
+            finally:
+                attempt.close()
+                await upstream.aclose()
+            return Response(
+                content=raw,
+                status_code=upstream.status_code,
+                media_type=upstream.headers.get("content-type", "application/json"),
+            )
+        else:
+            attempt.close()
         return StreamingResponse(
-            self.stream(upstream, api) if streamed else upstream.aiter_bytes(),
+            upstream.aiter_bytes(),
             status_code=upstream.status_code,
             media_type=upstream.headers.get("content-type", "application/json"),
             background=BackgroundTask(upstream.aclose),
         )
 
-    async def stream(self, upstream: httpx.Response, api: Api):
-        generation_id = None
-        metered = False
+    async def stream(self, upstream: httpx.Response, api: Api, attempt: _MeterAttempt):
         try:
             async for event in EventSource(upstream).aiter_sse():
                 if event.data != "[DONE]":
-                    message = request_contract.validate_json(event.data)
-                    identifier, usage, tokens = _usage(api, message)
-                    if identifier != generation_id and identifier is not None:
-                        generation_id = identifier
-                        self.record({"kind": "provider_generation", "id": generation_id})
-                    if usage is not None:
-                        self.record({"kind": "provider_usage", "id": generation_id, "usage": usage})
-                    if tokens is not None and not metered:
-                        metered = True
-                        if self.meter is not None:
-                            self.meter.add(*tokens)
+                    attempt.record_message(api, request_contract.validate_json(event.data))
                 name = "" if event.event == "message" else f"event: {event.event}\n"
                 yield f"{name}data: {event.data}\n\n"
         finally:
-            if not metered and self.meter is not None:
-                self.meter.add_unmeasured()
+            attempt.close()
 
     async def captured(
-        self, request: Request, url: str, payload: JsonObject, request_number: int, capture: Path
+        self,
+        request: Request,
+        url: str,
+        payload: JsonObject,
+        request_number: int,
+        capture: Path,
+        attempt: _MeterAttempt,
     ):
         options = payload.get("stream_options")
         include_usage = isinstance(options, dict) and options.get("include_usage") is True
@@ -599,8 +716,7 @@ class ProviderRelay:
             )
         except BaseException:
             _append(capture, UnansweredCall(request=request_number, reason="engine_unreachable"))
-            if self.meter is not None:
-                self.meter.add_unmeasured()
+            attempt.close()
             raise
         self.record(
             {"kind": "provider_request", "request": request_number, "status": upstream.status_code}
@@ -615,8 +731,9 @@ class ProviderRelay:
                 capture,
                 UnansweredCall(request=request_number, reason=reason, status=upstream.status_code),
             )
-            return self.unanswered(upstream, completion)
-        self.count(completion)
+            return self.unanswered(upstream, completion, attempt)
+        attempt.record_message("chat", completion)
+        attempt.close()
         call = _captured_call(request_number, completion)
         if call is None:
             _append(capture, UnansweredCall(request=request_number, reason="capture_missing"))
@@ -640,27 +757,16 @@ class ProviderRelay:
             )
         return JSONResponse(answer)
 
-    def unanswered(self, upstream: httpx.Response, body: JsonObject | None) -> JSONResponse:
-        if self.meter is not None:
-            if upstream.is_client_error:
-                self.meter.end()
-            else:
-                self.meter.add_unmeasured()
+    def unanswered(
+        self, upstream: httpx.Response, body: JsonObject | None, attempt: _MeterAttempt
+    ) -> JSONResponse:
+        if upstream.is_client_error:
+            attempt.settle_client_error()
+        else:
+            attempt.close()
         if upstream.is_success:
             return self.reject(502, "provider answered without a completion")
         return JSONResponse(
             body if body is not None else {"error": "provider error"},
             status_code=upstream.status_code,
         )
-
-    def count(self, completion: JsonObject) -> None:
-        identifier, usage, tokens = _usage("chat", completion)
-        if identifier is not None:
-            self.record({"kind": "provider_generation", "id": identifier})
-        if usage is not None:
-            self.record({"kind": "provider_usage", "id": identifier, "usage": usage})
-        if self.meter is not None:
-            if tokens is None:
-                self.meter.add_unmeasured()
-            else:
-                self.meter.add(*tokens)

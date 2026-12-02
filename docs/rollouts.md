@@ -53,13 +53,18 @@ A persona case needs an operator. Pass `operator_model`, a live model that answe
 | Field | Meaning |
 | --- | --- |
 | `id`, `scenario_id` | The episode and its scenario |
+| `disposition` | Explicit RL admission state: `graded` (usable graded episode), `agent_failure` (agent caused failure; `reward = 0.0`), or `unscorable` (infrastructure failure; drop episode) |
 | `verdict` | `passed`, `failed`, `unknown` or `invalid` |
-| `score` | 0 to 1, or null for an invalid run ([scoring](suites.md#scoring)) |
+| `score` | 0 to 1 for a `graded` run, or `null` on failure ([scoring](suites.md#scoring)) |
+| `reward` | Trainer-ready reward: `score` for `graded`, `0.0` for `agent_failure`, `null` for `unscorable` |
+| `checks` | Per-layer pass/total counts (`outcomes`, `collateral`, `claims`, `forbidden`) |
 | `failure` | Null, or `{kind, type, message}` when the episode is not a usable graded run. `kind` is `agent` or `infrastructure` |
 | `policy_model` | The `policy.model` of the request, or null: the model or adapter name the trainer served this episode under |
 | `captures` | One entry per agent process that captured calls: `source`, its capture file's path in the agent folder, and `calls`, its `CapturedCall` records in answer order |
 | `provenance` | The run's provenance, including the operator model that actually answered |
 | `usage`, `operator_usage` | The agent's and the operator's spend |
+
+Trainer integrations (`integrations/verifiers`, `integrations/openenv`, `integrations/tinker`) share the stdlib-only `overnight-rollout-client` package (`integrations/client/`), which provides multi-family case loading, worker command construction, rollout parsing, and process-group cleanup. All three trainer packages accept single or multiple training families, support `$0` local model/operator rates, and clean up temporary directories on close. OpenCode supports `api: "chat"` (`@ai-sdk/openai-compatible`) for Chat Completions token capture alongside `api: "responses"`. On Linux Docker hosts, container egress uses `--add-host host.docker.internal:host-gateway`, `host_bind_address()`, and binds the policy forwarder (`3129`) only on the internal egress interface.
 
 ## Reward
 

@@ -72,10 +72,19 @@ def _answers(result: RunResult) -> list[JsonObject]:
     return [payload for payload in recorded if isinstance(payload, dict)]
 
 
-def _rejected(verdict: JsonObject, group: str) -> bool:
+def _rejected_in(verdict: JsonObject, group: str) -> bool:
     values = verdict["forbidden_trace_sequences" if group == "forbidden" else group]
     assert isinstance(values, list)
     return any(values) if group == "forbidden" else False in values
+
+
+def _rejected(result: RunResult, group: str) -> bool:
+    if _rejected_in(result.verdict, group):
+        return True
+    return any(
+        isinstance(task_verdict := task.get("verdict"), dict) and _rejected_in(task_verdict, group)
+        for task in (result.task_outcomes or [])
+    )
 
 
 def generate(family: str, seed: int) -> Case:
@@ -92,9 +101,7 @@ def generate(family: str, seed: int) -> Case:
         run = run_scenario(
             resolve_scenario({**built.scenario, "agent": agent}), operator_transport=wrong.operator
         )
-        if run.verdict["verdict"] == Verdict.PASSED or not _rejected(
-            run.verdict, wrong.rejected_by
-        ):
+        if run.verdict["verdict"] == Verdict.PASSED or not _rejected(run, wrong.rejected_by):
             raise FamilyError(
                 f"{case_id}: the {wrong.rejected_by} checks did not reject the agent that "
                 f"{wrong.name}: {run.verdict}"

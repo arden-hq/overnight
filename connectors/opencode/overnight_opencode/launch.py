@@ -19,7 +19,7 @@ from overnight.adapters.config import (
     SessionBinding,
     SessionContext,
 )
-from overnight.adapters.evidence import source_identity
+from overnight.adapters.evidence import UsageMeter, source_identity
 from overnight.adapters.http import serve_http
 from overnight.adapters.protocol import Steer
 from overnight.adapters.provider import api_key, endpoint, provider_record
@@ -61,6 +61,7 @@ PATCHED_FILES = [
 
 OPENROUTER_PACKAGE = "@opencode/ai/providers/openrouter"
 NON_STRICT_TOOLS_RESPONSES_PACKAGE = "@opencode/ai/providers/openai-compatible-responses"
+OPENAI_COMPATIBLE_CHAT_PACKAGE = "@ai-sdk/openai-compatible"
 RELAY_KEY_ENV = "OVERNIGHT_OPENCODE_PROXY_KEY"
 
 
@@ -203,7 +204,9 @@ async def prepare(context: SessionContext) -> Launch:
     os.close(os.open(root / "provider.jsonl", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     stack = AsyncExitStack()
     try:
-        client = await stack.enter_async_context(httpx.AsyncClient(timeout=90))
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(timeout=options.request_timeout_seconds)
+        )
         relay = ProviderRelay(
             options,
             options.provider,
@@ -211,6 +214,7 @@ async def prepare(context: SessionContext) -> Launch:
             secret,
             client,
             record,
+            UsageMeter(),
             capture=run_capture(),
         )
         relay_url = await stack.enter_async_context(serve_http(relay.app))
@@ -253,6 +257,7 @@ def _launch(
     lifecycle = OpenCodeLifecycle()
 
     return Launch(
+        meters_usage=True,
         command=command,
         cwd=workspace,
         env=environment,
@@ -321,11 +326,12 @@ def _settings(context: SessionContext, options: OpenCodeOptions, base_url: str) 
         ),
     ]
     provider, model = options.model.split("/", 1)
-    package = (
-        OPENROUTER_PACKAGE
-        if options.provider == "openrouter"
-        else NON_STRICT_TOOLS_RESPONSES_PACKAGE
-    )
+    if options.provider == "openrouter":
+        package = OPENROUTER_PACKAGE
+    elif options.api == "chat":
+        package = OPENAI_COMPATIBLE_CHAT_PACKAGE
+    else:
+        package = NON_STRICT_TOOLS_RESPONSES_PACKAGE
     return {
         "model": options.model,
         "providers": {

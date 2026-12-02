@@ -1,6 +1,8 @@
 import os
 import shutil
+import stat
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import gettempdir
 from uuid import uuid4
@@ -55,8 +57,11 @@ def check_mounts(spec: AgentContainer) -> None:
         for path in enclosing:
             if source == path or source in path.parents:
                 raise ContainerUnavailable(f"mount {source} contains {path}", retryable=False)
-        if mount.target == AGENT_DIRECTORY or mount.target.startswith(f"{AGENT_DIRECTORY}/"):
-            raise ContainerUnavailable(f"mount target {mount.target} is reserved", retryable=False)
+        for reserved in (AGENT_DIRECTORY, CAPTURE_DIRECTORY):
+            if mount.target == reserved or mount.target.startswith(f"{reserved}/"):
+                raise ContainerUnavailable(
+                    f"mount target {mount.target} is reserved", retryable=False
+                )
 
 
 async def image_id(image: str) -> str:
@@ -77,13 +82,86 @@ async def image_id(image: str) -> str:
     raise ContainerUnavailable(f"docker cannot inspect {image}: {detail}", retryable=True)
 
 
+def host_bind_address() -> str:
+    """Host address reachable from a container via ``host.docker.internal``.
+
+    On macOS Docker Desktop, ``host.docker.internal`` reaches ``127.0.0.1``.
+    On Linux with ``--add-host host.docker.internal:host-gateway``, containers reach the
+    Docker bridge gateway IP (or an explicit ``OVERNIGHT_HOST_BIND_IP`` override).
+    """
+    override = os.environ.get("OVERNIGHT_HOST_BIND_IP")
+    if override:
+        return override
+    if sys.platform == "darwin":
+        return "127.0.0.1"
+    if shutil.which(DOCKER) is not None:
+        try:
+            done = subprocess.run(
+                [
+                    DOCKER,
+                    "network",
+                    "inspect",
+                    "bridge",
+                    "--format",
+                    "{{(index .IPAM.Config 0).Gateway}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            gateway = done.stdout.strip()
+            if done.returncode == 0 and gateway:
+                return gateway
+        except OSError, subprocess.TimeoutExpired:
+            pass
+    return "127.0.0.1"
+
+
 def keep_agent_folder(source: Path, target: Path) -> None:
-    try:
-        shutil.copytree(source, target, symlinks=True)
-    except shutil.Error as error:
-        lines = [f"{failed[0]}: {failed[2]}" for failed in error.args[0]]
-        with target.with_suffix(".copy-errors.txt").open("x") as report:
-            report.write("\n".join(lines) + "\n")
+    """Copy only regular files and directories out of a container workspace, never symlinks or special nodes."""
+    errors: list[str] = []
+    target.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for current, dirnames, filenames in os.walk(source, followlinks=False):
+        current_path = Path(current)
+        relative = current_path.relative_to(source)
+        dest_dir = target / relative
+        dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        kept_dirs: list[str] = []
+        for dirname in dirnames:
+            child = current_path / dirname
+            try:
+                mode = os.lstat(child).st_mode
+            except OSError as error:
+                errors.append(f"{child}: {error}")
+                continue
+            if stat.S_ISDIR(mode):
+                kept_dirs.append(dirname)
+            else:
+                errors.append(f"{child}: skipped non-directory entry")
+        dirnames[:] = kept_dirs
+        for filename in filenames:
+            child = current_path / filename
+            try:
+                fd = os.open(child, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError as error:
+                errors.append(f"{child}: {error}")
+                continue
+            try:
+                with os.fdopen(fd, "rb") as src:
+                    if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                        errors.append(f"{child}: skipped non-regular file")
+                        continue
+                    out_fd = os.open(
+                        dest_dir / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    )
+                    with os.fdopen(out_fd, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            except OSError as error:
+                errors.append(f"{child}: {error}")
+    if errors:
+        with target.with_suffix(".copy-errors.txt").open("x", encoding="utf-8") as report:
+            report.write("\n".join(errors) + "\n")
 
 
 def own_folder(folder: Path) -> None:
@@ -191,15 +269,18 @@ def network_environment() -> dict[str, str]:
     return {key: os.environ[key] for key in egress_variables() if key in os.environ}
 
 
-async def start_egress(name: str, spec: AgentContainer, policy_port: int | None = None) -> str:
+async def start_egress(
+    name: str,
+    spec: AgentContainer,
+    policy_port: int | None = None,
+) -> str:
     network, proxy = egress_names(name)
     await _docker("network", "create", "--internal", *_labels(), network)
     allow = [part for host in spec.allow_hosts for part in ("--allow", host)]
     if policy_port is not None:
-        allow += ["--policy-port", str(policy_port)]
+        allow += ["--policy-port", str(policy_port), "--policy-bind-alias", EGRESS_ALIAS]
     await _docker(
-        "run",
-        "--detach",
+        "create",
         "--pull",
         "never",
         "--name",
@@ -218,8 +299,12 @@ async def start_egress(name: str, spec: AgentContainer, policy_port: int | None 
         "256m",
         "--log-opt",
         "max-size=20m",
+        "--add-host",
+        "host.docker.internal:host-gateway",
         "--network",
-        "bridge",
+        network,
+        "--network-alias",
+        EGRESS_ALIAS,
         spec.image,
         "python3",
         "-m",
@@ -228,7 +313,8 @@ async def start_egress(name: str, spec: AgentContainer, policy_port: int | None 
         str(EGRESS_PORT),
         *allow,
     )
-    await _docker("network", "connect", "--alias", EGRESS_ALIAS, network, proxy)
+    await _docker("network", "connect", "bridge", proxy)
+    await _docker("start", proxy)
     with anyio.move_on_after(EGRESS_READY_SECONDS):
         while READY not in await _docker("logs", proxy):
             await anyio.sleep(0.1)

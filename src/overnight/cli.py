@@ -18,6 +18,7 @@ from overnight.adapters.http import serve_http
 from overnight.adapters.operator_model import ModelTransport
 from overnight.adapters.suite_runner import read_report, resume_suite, run_suite
 from overnight.adapters.workbench import WorkbenchConfig, create_app, response_schema
+from overnight.domain.contracts import ScenarioError
 from overnight.domain.models import TraceEntry
 from overnight.domain.values import json_value
 from overnight.domain.vocabulary import Verdict
@@ -115,6 +116,53 @@ class _TraceFile:
             raise self._write_error
 
 
+class RunFolder:
+    """Single owner of standard artifact paths inside a saved run directory."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    @property
+    def scenario(self) -> Path:
+        return self.root / "resolved-scenario.json"
+
+    @property
+    def overrides(self) -> Path:
+        return self.root / "overrides.json"
+
+    @property
+    def variation(self) -> Path:
+        return self.root / "variation.json"
+
+    @property
+    def trace(self) -> Path:
+        return self.root / "trace.jsonl"
+
+    @property
+    def usage(self) -> Path:
+        return self.root / "usage.json"
+
+    @property
+    def final_state(self) -> Path:
+        return self.root / "final-state.json"
+
+    @property
+    def provenance(self) -> Path:
+        return self.root / "provenance.json"
+
+    @property
+    def task_outcomes(self) -> Path:
+        return self.root / "task-outcomes.json"
+
+    @property
+    def verdict(self) -> Path:
+        return self.root / "verdict.json"
+
+    @property
+    def agent(self) -> Path:
+        return self.root / "agent"
+
+
 def _write_json(path: Path, value: JsonValue) -> None:
     _write_private(
         path,
@@ -194,36 +242,37 @@ def run(
     if out.exists():
         raise click.UsageError(f"--out {out} already exists")
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    folder = RunFolder(out)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    _write_json(out / "resolved-scenario.json", resolved.to_dict())
+    _write_json(folder.scenario, resolved.to_dict())
     if overrides is not None:
-        _write_json(out / "overrides.json", load_json(overrides))
+        _write_json(folder.overrides, load_json(overrides))
     if variation_config is not None:
-        _write_json(out / "variation.json", variation_config.model_dump(mode="json"))
+        _write_json(folder.variation, variation_config.model_dump(mode="json"))
     started = time.monotonic()
     try:
-        with _open_private(out / "trace.jsonl") as output:
+        with _open_private(folder.trace) as output:
             trace = _TraceFile(output)
             result = run_scenario(
                 resolved,
-                agent_folder=out / "agent",
+                agent_folder=folder.agent,
                 operator_transport=operator_transport,
                 trace_sink=trace.append,
             )
             trace.raise_write_error()
         _write_json(
-            out / "usage.json",
+            folder.usage,
             {
                 "seconds": time.monotonic() - started,
                 **result.usage.model_dump(mode="json"),
                 "operator": result.operator_usage.model_dump(mode="json"),
             },
         )
-        _write_json(out / "final-state.json", result.final_state)
-        _write_json(out / "provenance.json", result.provenance)
+        _write_json(folder.final_state, result.final_state)
+        _write_json(folder.provenance, result.provenance)
         if result.task_outcomes is not None:
-            _write_json(out / "task-outcomes.json", json_value(result.task_outcomes))
-        _write_json(out / "verdict.json", result.verdict)
+            _write_json(folder.task_outcomes, json_value(result.task_outcomes))
+        _write_json(folder.verdict, result.verdict)
     except Exception as error:
         raise InfrastructureError(error) from error
     click.echo(
@@ -586,9 +635,12 @@ def main(argv: list[str] | None = None) -> int:
     except FileExistsError as error:
         click.echo(f"Error: {error.filename} already exists", err=True)
         return USAGE_EXIT_CODE
-    except (ValueError, OSError) as error:
+    except (ScenarioError, ValueError, FileNotFoundError, IsADirectoryError) as error:
         click.echo(f"invalid scenario: {error}", err=True)
         return 3
+    except OSError as error:
+        InfrastructureError(error).show()
+        return INFRASTRUCTURE_EXIT_CODE
     except click.Abort:
         click.echo("Aborted.", err=True)
         return 1

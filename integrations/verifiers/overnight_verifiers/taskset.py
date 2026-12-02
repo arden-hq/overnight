@@ -1,15 +1,31 @@
-import json
-import os
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import verifiers.v1 as vf
+from overnight_rollout_client import (
+    check_split,
+    has_persona,
+    load_family_cases,
+    overnight_python,
+    parse_rollout_result,
+)
 from pydantic import Field
 
-
-def overnight_python() -> str:
-    return os.environ.get("OVERNIGHT_PYTHON", "")
+__all__ = [
+    "ENGINE_SIDE_4XX",
+    "UNANSWERED_WHEN_CANCELLED",
+    "OvernightData",
+    "OvernightError",
+    "OvernightTask",
+    "OvernightTaskset",
+    "OvernightTasksetConfig",
+    "check_split",
+    "engine_fault",
+    "failed_on_engine_side",
+    "has_persona",
+    "overnight_python",
+    "result_unless_agent_ran_out_of_time",
+]
 
 
 class OvernightError(Exception):
@@ -34,6 +50,7 @@ def engine_fault(trace: vf.Trace) -> str | None:
 
 
 UNANSWERED_WHEN_CANCELLED = "overnight_unanswered_calls"
+SETUP_TIMEOUT_FLAG = "overnight_setup_timeout"
 
 
 def result_unless_agent_ran_out_of_time(trace: vf.Trace) -> dict[str, Any] | None:
@@ -48,6 +65,8 @@ def result_unless_agent_ran_out_of_time(trace: vf.Trace) -> dict[str, Any] | Non
             f"the rollout stopped (stop {trace.stop_condition}) with "
             f"{trace.info[UNANSWERED_WHEN_CANCELLED]} policy call(s) the harness got no answer to"
         )
+    if trace.info.get(SETUP_TIMEOUT_FLAG):
+        raise OvernightError("the rollout timed out before the worker finished starting")
     if trace.stop_condition == "agent_timeout":
         return None
     raise OvernightError(
@@ -58,6 +77,8 @@ def result_unless_agent_ran_out_of_time(trace: vf.Trace) -> dict[str, Any] | Non
 class OvernightTasksetConfig(vf.TasksetConfig):
     family: Path | None = None
     """A directory written by `overnight generate ... --out DIR` (it holds `family.json`)."""
+    families: list[Path] = Field(default_factory=list)
+    """Optional list of generated family directories for multi-family training."""
     held_out: list[Path] = Field(default_factory=list)
     """Hand-written scenario and suite folders the family must not overlap. Default: the
     repository's `examples`, as `overnight.families.split` defaults."""
@@ -74,42 +95,6 @@ class OvernightData(vf.TaskData):
     seed: int
 
 
-def has_persona(scenario: dict[str, Any]) -> bool:
-    operator = scenario.get("operator")
-    return isinstance(operator, dict) and isinstance(operator.get("persona"), dict)
-
-
-def check_split(python: str, family: Path, held_out: list[Path]) -> None:
-    if not python:
-        raise ValueError("set OVERNIGHT_PYTHON or --env.taskset.python to Overnight's interpreter")
-    command = [python, "-m", "overnight.families.split", str(family)]
-    for folder in held_out:
-        command += ["--held-out", str(folder)]
-    done = subprocess.run(command, capture_output=True, text=True, check=False)
-    if done.returncode != 0:
-        raise ValueError(f"split check failed for {family}:\n{done.stderr or done.stdout}")
-
-
-def family_rows(family: Path) -> list[OvernightData]:
-    family = family.resolve()
-    index = json.loads((family / "family.json").read_text(encoding="utf-8"))
-    rows = []
-    for case in index["cases"]:
-        path = (family / case["scenario"]).resolve()
-        if path.parent != family:
-            raise ValueError(f"case {case['id']} names a scenario outside {family}")
-        rows.append(
-            OvernightData(
-                id=case["id"],
-                name=case["id"],
-                scenario=json.loads(path.read_text(encoding="utf-8")),
-                family=index["family"],
-                seed=case["seed"],
-            )
-        )
-    return rows
-
-
 class OvernightTask(vf.Task[OvernightData]):
     """One Overnight episode. Its reward is Overnight's score; an episode the agent under
     training broke, or ran out of time on, scores 0, and one Overnight could not grade never
@@ -120,24 +105,30 @@ class OvernightTask(vf.Task[OvernightData]):
         result = result_unless_agent_ran_out_of_time(trace)
         if result is None:
             return 0.0
-        failure = result["failure"]
-        if failure is not None and failure["kind"] == "agent":
-            return 0.0
-        if result["score"] is None:
-            raise OvernightError(f"Overnight returned no score (verdict {result['verdict']})")
-        return float(result["score"])
+        return parse_rollout_result(result, OvernightError).reward
 
     @vf.metric
     async def overnight_passed(self, trace: vf.Trace) -> float:
         result = result_unless_agent_ran_out_of_time(trace)
-        return float(result is not None and result["verdict"] == "passed")
+        if result is None:
+            return 0.0
+        return float(parse_rollout_result(result, OvernightError).passed)
 
 
 class OvernightTaskset(vf.Taskset[OvernightTask, OvernightTasksetConfig]):
     def load(self):
-        family = self.config.family
-        if family is None:
+        folders = list(self.config.families)
+        if self.config.family is not None:
+            folders.insert(0, self.config.family)
+        if not folders:
             raise ValueError("set --env.taskset.family to a generated family directory")
-        check_split(self.config.python, family, self.config.held_out)
-        for data in family_rows(family):
+        cases = load_family_cases(self.config.python, folders, self.config.held_out)
+        for case in cases:
+            data = OvernightData(
+                id=case.id,
+                name=case.id,
+                scenario=case.scenario,
+                family=case.family,
+                seed=case.seed,
+            )
             yield OvernightTask(data, self.config.task)

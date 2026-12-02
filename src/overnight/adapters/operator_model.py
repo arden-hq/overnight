@@ -13,6 +13,7 @@ from overnight.execution.operator import Completion, Expects, Message, OperatorU
 from overnight.execution.usage import ProcessUsage, readable, text_request_cost_bound
 
 MAX_RESPONSE_BYTES = 1_048_576
+TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
@@ -37,7 +38,10 @@ class ModelTransport:
     source: Literal["model"] = "model"
 
     def __init__(
-        self, config: OperatorModel, seed: int, environ: Mapping[str, str] = os.environ
+        self,
+        config: OperatorModel,
+        seed: int,
+        environ: Mapping[str, str] = os.environ,
     ) -> None:
         provider = endpoint(config.provider)
         key = environ.get(provider.api_key_env)
@@ -83,11 +87,13 @@ class ModelTransport:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
             raise OperatorUnavailable(
-                f"operator model returned HTTP {error.code}: {self._provider_error(error)}"
+                f"operator model returned HTTP {error.code}: {self._provider_error(error)}",
+                retryable=error.code in TRANSIENT_HTTP_CODES,
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise OperatorUnavailable(
-                f"operator model unreachable: {type(error).__name__}"
+                f"operator model unreachable: {type(error).__name__}",
+                retryable=True,
             ) from None
         if len(raw) > MAX_RESPONSE_BYTES:
             raise OperatorUnavailable("operator model response exceeds 1 MiB")

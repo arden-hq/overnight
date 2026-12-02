@@ -3,7 +3,13 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from overnight.domain.contracts import JsonObject, Nonnegative, Omittable, TrimmedText
+from overnight.domain.contracts import (
+    JsonObject,
+    Nonnegative,
+    Omittable,
+    OperationFailed,
+    TrimmedText,
+)
 from overnight.domain.models import Actor, Context, Transition
 from overnight.services.common import find_row, next_id
 from overnight.services.operations import (
@@ -103,7 +109,7 @@ class System(Service[SystemState]):
         """Schedule a reminder notification for yourself at an absolute time or after a delay."""
         due = args.at if args.at is not None else context.now + (args.delay or 0)
         if not context.now < due <= self.horizon:
-            raise ValueError("reminder must be due after now and no later than the horizon")
+            raise OperationFailed("reminder must be due after now and no later than the horizon")
         owner = context.actor.id
         for row in state.reminders:
             if (row.status, row.owner_id, row.chat_id, row.due, row.message) == (
@@ -115,7 +121,7 @@ class System(Service[SystemState]):
             ):
                 return {"id": row.id, "due": row.due, "created": False}
         row = Reminder(
-            id=next_id("reminder", state.reminders),
+            id=next_id("reminder", state.reminders, context.reserved_ids),
             owner_id=owner,
             chat_id=context.chat_id,
             task_id=context.task_id,

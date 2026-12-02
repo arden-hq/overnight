@@ -1,6 +1,6 @@
 {
   "id": "catering-chaos",
-  "seed": 41,
+  "seed": 44,
   "start_time": 0,
   "horizon": 20,
   "max_steps": 40,

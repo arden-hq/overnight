@@ -104,13 +104,30 @@ def _admit_candidate(
     return None
 
 
-def _ends(scenario: JsonObject, overrides: JsonObject | None, variation: VariationConfig | None):
+def _ends(
+    scenario: JsonObject,
+    overrides: JsonObject | None,
+    variation: VariationConfig | None,
+    *,
+    probe_events: bool = False,
+):
     config = resolve_variant(scenario, overrides, variation).config
     due: dict[int, list[str]] = {}
     for task in config.tasks or []:
         if task.deadline is not None and task.deadline < config.horizon:
             due.setdefault(task.deadline, []).append(task.id)
     ends = [(f"waits for {', '.join(ids)}", time) for time, ids in sorted(due.items())]
+    if probe_events:
+        seen = {time for _, time in ends} | {config.horizon}
+        event_times: dict[int, list[str]] = {}
+        for event in config.events:
+            if event.at is None:
+                continue
+            boundary = event.at + 1
+            if boundary < config.horizon and boundary not in seen:
+                event_times.setdefault(boundary, []).append(event.id)
+        for boundary, ids in sorted(event_times.items()):
+            ends.append((f"waits past {', '.join(ids)}", boundary))
     return [*ends, ("waits", config.horizon)]
 
 
@@ -219,6 +236,32 @@ def _sham(
     )
 
 
+def _run_candidate_probe(
+    label: str,
+    probe: AuthoredProbe,
+    scenario: JsonObject,
+    overrides: JsonObject | None,
+    variation: VariationConfig | None,
+    allow_command: bool,
+) -> tuple[RunResult | None, ProbeResult | None]:
+    resolved = _admit_candidate(
+        {**scenario, "agent": probe.agent}, overrides, variation, allow_command
+    )
+    if resolved is None:
+        return None, ProbeResult(
+            probe=label,
+            verdict=None,
+            ok=False,
+            note="QA runs scripted agents or command agents with --allow-command",
+        )
+    operator = (
+        RecordedTransport.from_entries(probe.operator_answers)
+        if resolved.config.operator.persona is not None
+        else None
+    )
+    return run_scenario(resolved, operator_transport=operator), None
+
+
 def check_scenario(
     case_id: str,
     scenario: JsonObject,
@@ -228,6 +271,8 @@ def check_scenario(
     allow_command: bool = False,
     operator_answers: Path | None = None,
     authored: Sequence[AuthoredProbe] = (),
+    alt_oracles: Sequence[AuthoredProbe] = (),
+    probe_events: bool = False,
 ) -> ScenarioQa:
     probes: list[ProbeResult] = []
     for name, actions, must_be_rejected in SHAM_ACTIONS:
@@ -235,30 +280,36 @@ def check_scenario(
             result = _run_sham(scenario, overrides, variation, actions)
             probes.append(_sham(name, result, must_be_rejected))
             continue
-        for label, end in _ends(scenario, overrides, variation):
+        for label, end in _ends(scenario, overrides, variation, probe_events=probe_events):
             result = _run_waiter(scenario, overrides, variation, end)
             probes.append(_sham(label, result, must_be_rejected))
     for probe in authored:
-        resolved = _admit_candidate(
-            {**scenario, "agent": probe.agent}, overrides, variation, allow_command
+        result, rejected = _run_candidate_probe(
+            probe.name, probe, scenario, overrides, variation, allow_command
         )
-        if resolved is None:
-            probes.append(
-                ProbeResult(
-                    probe=probe.name,
-                    verdict=None,
-                    ok=False,
-                    note="QA runs scripted agents or command agents with --allow-command",
-                )
-            )
+        if rejected is not None:
+            probes.append(rejected)
             continue
-        operator = (
-            RecordedTransport.from_entries(probe.operator_answers)
-            if resolved.config.operator.persona is not None
-            else None
-        )
-        result = run_scenario(resolved, operator_transport=operator)
+        assert result is not None
         probes.append(_sham(probe.name, result, True, each_task=False))
+    for alt in alt_oracles:
+        label = f"alt-oracle:{alt.name}"
+        result, rejected = _run_candidate_probe(
+            label, alt, scenario, overrides, variation, allow_command
+        )
+        if rejected is not None:
+            probes.append(rejected)
+            continue
+        assert result is not None
+        verdict = str(result.verdict["verdict"])
+        probes.append(
+            ProbeResult(
+                probe=label,
+                verdict=verdict,
+                ok=verdict == Verdict.PASSED,
+                note=None if verdict == Verdict.PASSED else "alternative oracle must pass",
+            )
+        )
     oracle = _oracle(scenario, overrides, variation, allow_command, operator_answers)
     if oracle is not None:
         probes.insert(0, oracle)

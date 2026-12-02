@@ -17,7 +17,7 @@ overnight qa cases/order-resolution-0003.json \
   --probes cases/order-resolution-0003-probes.json
 ```
 
-`generate` writes `<family>-<seed>.json`, `<family>-<seed>-operator.jsonl` and `<family>-<seed>-probes.json` for each seed from `--seed` on, and `family.json`, which lists each case with its seed and its hidden record (`facts`). Seeds run from 0 to 9999, so every case id spells its seed in four digits. The output directory must not exist; `generate` writes into a staging directory beside it and renames it into place, so the directory never appears half-written and a failed run leaves nothing behind, including parent directories it created.
+`generate` writes `<family>-<seed>.json`, `<family>-<seed>-operator.jsonl` and `<family>-<seed>-probes.json` for each seed from `--seed` on, and writes `family.json`, which lists each case with its seed and its hidden record (`facts`). Seeds run from 0 to 9999, so every case id spells its seed in four digits. The output directory must not exist; `generate` writes into a staging directory beside it and renames it into place, so the directory never appears half-written and a failed run leaves nothing behind, including parent directories it created.
 
 `generate` runs the oracle and every wrong agent once. A case whose oracle does not pass, or whose wrong agent passes or is not rejected by the check group it targets, is a family defect: `generate` stops and writes nothing.
 
@@ -69,14 +69,15 @@ Not graded:
 
 ## Training and held-out cases
 
-Generated families are for training. The hand-written scenarios and suites under `examples/` stay held out for evaluation. `overnight.families.split`, also run as `scripts/check_split.py`, fails loudly when the two overlap: a family id or generated case id that names a held-out scenario, suite, suite case or variation, a held-out id named like a family case, or a generated scenario that equals a held-out one apart from its id, seed and agent.
+Generated families are for training. The hand-written scenarios and suites under `examples/` stay held out for evaluation. `overnight.families.split`, also run as `scripts/check_split.py`, checks train/held-out separation across IDs, exact copies, and structural fingerprints (service kinds, actor grants, check shapes, and task/event counts):
 
 ```bash
 .venv/bin/python scripts/check_split.py cases/ [--held-out examples]
+.venv/bin/python scripts/check_split.py --manifest train_dir_1/ train_dir_2/ [--held-out examples]
 ```
 
-It exits 0 when the sets are apart and 1 with each overlap listed otherwise. It also fails when there is nothing to compare: a held-out set with no scenarios or a family with no cases. It catches shared ids and exact copies only; a generated scenario that differs from a held-out one in any other field passes.
+It exits 0 when the sets are apart and 1 with each overlap listed otherwise. `--manifest` additionally checks for duplicate case IDs across multiple training directories.
 
 ## Adding a family
 
-A family module provides a `sample(seed)` that returns its facts, a `scenario(case_id, seed, facts)`, an operator transport that answers the oracle's requests by the persona's brief, and its wrong agents with the check group each must fail. Register it in `FAMILIES` in `src/overnight/families/__init__.py`. Its oracle must pass for every seed, and every sham probe of `overnight qa` must be rejected.
+A family module provides a `sample(seed)` returning its facts, a `scenario(case_id, seed, facts)`, an operator transport for its oracle and wrong agents, and its wrong agents with the check group each must fail. Register it in `FAMILIES` in `src/overnight/families/__init__.py`. Its oracle must pass for every seed, and every sham probe of `overnight qa` must be rejected.

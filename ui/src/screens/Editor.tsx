@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs } from "@/components/ui/tabs";
-import type { ScenarioDetail } from "../api/types";
-import { scenarioPath, useCatalog, useResource } from "../lib/api";
+import type { ScenarioDetail, ScenarioQa } from "../api/types";
+import { errorText, scenarioPath, scenarioQaPath, send, useCatalog, useResource } from "../lib/api";
 import { DraftInputsContext, useDraft, type DraftHandle } from "../lib/drafts";
 import { href, type Section } from "../lib/router";
 import { arr, obj, runStatus, str, type Json } from "../lib/run";
@@ -38,14 +38,39 @@ function Validity({ draft, detail }: { draft: DraftHandle; detail: ScenarioDetai
   );
 }
 
+type QaState =
+  | { kind: "idle" }
+  | { kind: "running" }
+  | { kind: "done"; result: ScenarioQa }
+  | { kind: "error"; message: string };
+
 function EditorPage({ id, section, detail }: { id: string; section: Section; detail: ScenarioDetail }) {
   const { refresh } = useCatalog();
   const draft = useDraft(id, detail, () => void refresh());
   const [raw, setRaw] = useState(false);
+  const [qa, setQa] = useState<QaState>({ kind: "idle" });
+  const qaEpoch = useRef(0);
   const { summary } = detail;
   const last = summary.last_run;
   const doc = draft.doc;
   const problem = draft.problem;
+
+  useEffect(() => {
+    qaEpoch.current += 1;
+    setQa({ kind: "idle" });
+  }, [doc]);
+
+  const runQa = async () => {
+    const epoch = ++qaEpoch.current;
+    setQa({ kind: "running" });
+    try {
+      const payload = draft.dirty ? { scenario: doc } : {};
+      const result = await send<ScenarioQa>("POST", scenarioQaPath(id), payload);
+      if (qaEpoch.current === epoch) setQa({ kind: "done", result });
+    } catch (cause) {
+      if (qaEpoch.current === epoch) setQa({ kind: "error", message: errorText(cause) });
+    }
+  };
   return (
     <div className="editor">
       <div className="pagehead">
@@ -59,6 +84,10 @@ function EditorPage({ id, section, detail }: { id: string; section: Section; det
             Last run <StatusWord status={runStatus(last.verdict)} />
           </a>
         )}
+        <Button variant="outline" size="sm" className="shadow-sm" onClick={() => void runQa()} disabled={qa.kind === "running" || draft.invalidInput}>
+          <Icon name="shield" />
+          {qa.kind === "running" ? "Running QA…" : "Run QA"}
+        </Button>
         <Button variant={raw ? "secondary" : "ghost"} size="sm" aria-pressed={raw} onClick={() => setRaw(!raw)}>
           <Icon name="json" />
           JSON
@@ -105,6 +134,37 @@ function EditorPage({ id, section, detail }: { id: string; section: Section; det
             </Button>
           )}
         </div>
+      )}
+      {qa.kind === "error" && (
+        <div className="banner failure" role="alert">
+          <Icon name="x" />
+          <span className="truncate">{qa.message}</span>
+          <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label="Dismiss QA error" onClick={() => setQa({ kind: "idle" })}>
+            <Icon name="x" />
+          </Button>
+        </div>
+      )}
+      {qa.kind === "done" && (
+        <section className="qa-panel pane mx-4 mt-2">
+          <div className="flex items-center gap-2 mb-2">
+            <Icon name={qa.result.status === "ok" ? "check" : qa.result.status === "defect" ? "x" : "dash"} className={qa.result.status === "ok" ? "text-pass" : qa.result.status === "defect" ? "text-fail" : "text-muted-foreground"} />
+            <strong>Scenario QA</strong>
+            <Badge variant={qa.result.status === "ok" ? "secondary" : "outline"}>{qa.result.status === "ok" ? "OK" : qa.result.status === "defect" ? "Defect" : "No oracle"}</Badge>
+            <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label="Close QA results" onClick={() => setQa({ kind: "idle" })}>
+              <Icon name="x" />
+            </Button>
+          </div>
+          <div className="flex flex-col gap-1 text-sm">
+            {qa.result.probes.map((probe) => (
+              <div key={probe.probe} className="flex items-center gap-3">
+                <span className="font-medium w-40 truncate">{probe.probe}</span>
+                <span className={probe.ok ? "text-pass font-medium" : "text-fail font-medium"}>{probe.ok ? "Pass" : "Fail"}</span>
+                <span className="text-muted-foreground mono text-xs">{probe.verdict ?? "—"}</span>
+                {probe.note && <span className="text-muted-foreground truncate">{probe.note}</span>}
+              </div>
+            ))}
+          </div>
+        </section>
       )}
       <div className="editor-body">
         <DraftInputsContext value={draft.inputs}>

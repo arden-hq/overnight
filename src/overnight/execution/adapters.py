@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import threading
@@ -29,6 +28,7 @@ from overnight.domain.contracts import (
     CommandAgent,
     HarnessAgent,
     JsonObject,
+    ScenarioError,
     ScriptedAgent,
     action_contract,
 )
@@ -61,7 +61,7 @@ from overnight.execution.container import (
 )
 from overnight.execution.container import remove as remove_container
 from overnight.execution.container import sweep as sweep_containers
-from overnight.execution.usage import capture_path, usage_path
+from overnight.execution.usage import capture_path, open_regular, usage_path
 
 MAX_RESPONSE_BYTES = 1_048_576
 json_object = TypeAdapter(JsonObject)
@@ -106,11 +106,23 @@ def _leaf_message(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _classify_failure(error: Exception) -> tuple[FailureKind, bool]:
+    if isinstance(error, AgentBehaviorError):
+        return FailureKind.AGENT, True
+    if isinstance(error, (ScenarioError, ValidationError, ValueError, ContractError)):
+        return FailureKind.INFRASTRUCTURE, False
+    if isinstance(error, ContainerUnavailable):
+        return FailureKind.INFRASTRUCTURE, error.retryable
+    if isinstance(error, (AdapterError, OSError, TimeoutError)):
+        return FailureKind.INFRASTRUCTURE, True
+    return FailureKind.INFRASTRUCTURE, getattr(error, "retryable", True) is not False
+
+
 def describe_failure(error: Exception) -> JsonObject:
-    failed_in_agent = isinstance(error, AgentBehaviorError)
+    kind, retryable = _classify_failure(error)
     return {
-        "kind": str(FailureKind.AGENT if failed_in_agent else FailureKind.INFRASTRUCTURE),
-        "retryable": not isinstance(error, ContractError),
+        "kind": str(kind),
+        "retryable": retryable,
         "type": type(error).__name__,
         "message": _leaf_message(error),
     }
@@ -221,6 +233,7 @@ class CommandAdapter(ManagedAdapter):
 class Training:
     capture: bool = False
     policy_port: int | None = None
+    withheld_env: frozenset[str] = frozenset()
 
     @property
     def requested(self) -> bool:
@@ -350,6 +363,7 @@ class PersistentCommandAdapter(ManagedAdapter):
             "OVERNIGHT_CHAT_NAMESPACE",
             TRAINING_CAPTURE_PATH_VARIABLE,
             AGENT_DIRECTORY_VARIABLE,
+            *self.training.withheld_env,
         ):
             environment.pop(key, None)
         if self.container is not None:
@@ -701,17 +715,14 @@ class PersistentCommandAdapter(ManagedAdapter):
 
 def _keep_capture(source: Path, target: Path) -> None:
     try:
-        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open_regular(source) as captured:
+            output = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(output, "wb") as kept:
+                shutil.copyfileobj(captured, kept)
     except FileNotFoundError:
         return
     except OSError as error:
         raise AdapterError(f"capture file is not a regular file: {error}") from error
-    with os.fdopen(descriptor, "rb") as captured:
-        if not stat.S_ISREG(os.fstat(captured.fileno()).st_mode):
-            raise AdapterError("capture file is not a regular file")
-        output = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(output, "wb") as kept:
-            shutil.copyfileobj(captured, kept)
 
 
 def make_adapter(

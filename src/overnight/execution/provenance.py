@@ -2,6 +2,7 @@ import hashlib
 import json
 import subprocess
 import sys
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from overnight.execution.adapters import (
 )
 from overnight.execution.harness import HarnessAdapter
 from overnight.execution.scenario import ResolvedScenario
+from overnight.execution.usage import read_regular_bytes
 
 PACKAGE = Path(__file__).resolve().parents[1]
 REPO = PACKAGE.parents[1] if PACKAGE.parent.name == "src" else None
@@ -93,24 +95,53 @@ def _package_version() -> str | None:
         return None
 
 
+@dataclass
+class _ProvenanceCache:
+    key: tuple[object, ...] | None = None
+    value: JsonObject | None = None
+
+
+_CACHE = _ProvenanceCache()
+
+
+def _provenance_fingerprint() -> tuple[object, ...]:
+    paths: list[Path] = sorted(PACKAGE.rglob("*.py"))
+    if REPO is not None:
+        for name in ("pyproject.toml", "uv.lock", ".git/HEAD", ".git/index"):
+            candidate = REPO / name
+            if candidate.exists():
+                paths.append(candidate)
+    stats: list[tuple[str, int, int]] = []
+    for path in sorted(paths):
+        try:
+            info = path.stat()
+            stats.append((str(path), info.st_mtime_ns, info.st_size))
+        except OSError:
+            stats.append((str(path), -1, -1))
+    return (str(PACKAGE), str(REPO) if REPO is not None else None, tuple(stats))
+
+
 def backend_provenance() -> JsonObject:
-    return {
+    key = _provenance_fingerprint()
+    if _CACHE.value is not None and _CACHE.key == key:
+        return dict(_CACHE.value)
+    value: JsonObject = {
         "git_commit": _git_commit(),
         "sha256": _source_sha256(),
         "version": _package_version(),
         "python": sys.version.split()[0],
     }
+    _CACHE.key = key
+    _CACHE.value = value
+    return dict(value)
 
 
 def read_connector_sidecar(path: Path) -> JsonObject | None:
-    if not path.exists():
-        return None
     try:
-        with path.open("rb") as input_file:
-            contents = input_file.read(1_048_577)
-        if len(contents) > 1_048_576:
-            raise ValueError("connector provenance exceeds 1 MiB")
+        contents = read_regular_bytes(path, 1_048_576)
         return ConnectorSidecar.model_validate_json(contents).model_dump(mode="json")
+    except FileNotFoundError:
+        return None
     except ValidationError as error:
         raise ValueError(
             f"invalid connector provenance: validation failed ({error.error_count()} errors)"
