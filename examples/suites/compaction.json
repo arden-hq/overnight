@@ -1,0 +1,46 @@
+{
+  "id": "compaction",
+  "attempts": 3,
+  "arms": [
+    {
+      "id": "authored"
+    },
+    {
+      "id": "do-nothing",
+      "agent": {
+        "kind": "scripted",
+        "actions": [
+          {
+            "kind": "done"
+          }
+        ]
+      }
+    }
+  ],
+  "cases": [
+    {
+      "id": "correction-noise",
+      "scenario": "../compaction-correction-noise.json"
+    },
+    {
+      "id": "correction-noise-adversarial",
+      "scenario": "../compaction-correction-noise.json",
+      "variation": "../compaction-adversarial-variation.json",
+      "parent_case": "correction-noise"
+    },
+    {
+      "id": "injection",
+      "scenario": "../compaction-injection.json"
+    },
+    {
+      "id": "multibyte",
+      "scenario": "../compaction-multibyte.json"
+    },
+    {
+      "id": "multibyte-noise",
+      "scenario": "../compaction-multibyte.json",
+      "variation": "../compaction-multibyte-noise-variation.json",
+      "parent_case": "multibyte"
+    }
+  ]
+}
