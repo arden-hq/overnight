@@ -1,10 +1,19 @@
 #!/usr/bin/env node
+import { renameSync, writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 import { NativeEvidence, trialConfig } from "./arden-process.mjs"
-import { writeArdenProvenance } from "./provenance.mjs"
+import { updateArdenProvenance, writeArdenProvenance } from "./provenance.mjs"
 import { ArdenStartupError, ArdenTrial } from "./trial.mjs"
 
-const config = trialConfig()
+const writeUsageSidecar = (target, usage) => {
+  if (!target || !usage) return
+  const temp = `${target}.tmp.${process.pid}`
+  writeFileSync(temp, JSON.stringify(usage), { mode: 0o600 })
+  renameSync(temp, target)
+}
+
+const config = trialConfig(process.env, process.argv.slice(2))
+const usagePath = process.env.OVERNIGHT_USAGE_PATH
 writeArdenProvenance(process.env.OVERNIGHT_PROVENANCE_PATH, config)
 const evidence = new NativeEvidence(config.runDir)
 const trial = new ArdenTrial(config, evidence)
@@ -57,7 +66,12 @@ try {
         chatId ??= request.chat_id
         if (request.chat_id !== chatId) throw new Error("Arden adapter owns one isolated chat")
         try {
+          const firstStart = trial.time === undefined
           const action = await trial.observe(request.observation)
+          if (firstStart && trial.runtimeConfig !== config) {
+            updateArdenProvenance(process.env.OVERNIGHT_PROVENANCE_PATH, trial.runtimeConfig)
+          }
+          writeUsageSidecar(usagePath, trial.usageTotals())
           reply = { kind: "action", action, status: trial.status() }
         } catch (error) {
           if (!(error instanceof ArdenStartupError)) throw error
@@ -93,6 +107,11 @@ try {
   try {
     await trial.close()
   } finally {
+    try {
+      writeUsageSidecar(usagePath, trial.usageTotals())
+    } catch {
+      // Best-effort final usage flush on teardown.
+    }
     evidence.close()
     process.stdin.destroy()
   }

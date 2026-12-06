@@ -58,7 +58,7 @@ const hashedConnectorFiles = () =>
   filesUnder(connectorDir, (name) => name.endsWith(".mjs") && !name.endsWith(".test.mjs"))
 
 const hashedRuntimeFiles = (repo) => {
-  const server = join(repo, "apps/server-ts")
+  const server = join(repo, "apps/server")
   const libs = join(repo, "libs")
   const sdk = mcpSdkRoot(repo)
   const built = (name) => name.endsWith(".js") || name.endsWith(".json")
@@ -83,27 +83,49 @@ const hashedRuntimeFiles = (repo) => {
 const overnightVersion = () =>
   readFileSync(join(overnightRepo, "pyproject.toml"), "utf8").match(/^version = "([^"]+)"/m)?.[1] ?? null
 
-export const ardenProvenance = (config) => ({
-  implementation: "arden",
-  code: {
-    git_commit: gitCommit(overnightRepo),
-    sha256: hashFiles(overnightRepo, hashedConnectorFiles()),
-    version: overnightVersion()
-  },
-  runtime: {
-    git_commit: gitCommit(config.repo),
-    sha256: hashFiles(config.repo, hashedRuntimeFiles(config.repo)),
-    version: JSON.parse(readFileSync(join(config.repo, "apps/server-ts/package.json"), "utf8"))
-      .version ?? null
-  },
-  model: {
-    name: config.model,
-    settings: {},
-    uses_runtime_defaults: true
+const modelSettings = (config) => {
+  const settings = {}
+  if (config.contextLimit !== undefined) settings.context_limit = config.contextLimit
+  if (config.compactionTrigger !== undefined) settings.compaction_trigger = config.compactionTrigger
+  if (config.reasoningEffort !== undefined) settings.reasoning_effort = config.reasoningEffort
+  if (config.seedFixture !== undefined) {
+    settings.fixture_sha256 = createHash("sha256")
+      .update(JSON.stringify(config.seedFixture))
+      .digest("hex")
+      .slice(0, 16)
   }
-})
+  return settings
+}
+
+export const ardenProvenance = (config) => {
+  const settings = modelSettings(config)
+  return {
+    implementation: "arden",
+    code: {
+      git_commit: gitCommit(overnightRepo),
+      sha256: hashFiles(overnightRepo, hashedConnectorFiles()),
+      version: overnightVersion()
+    },
+    runtime: {
+      git_commit: gitCommit(config.repo),
+      sha256: hashFiles(config.repo, hashedRuntimeFiles(config.repo)),
+      version: JSON.parse(readFileSync(join(config.repo, "apps/server/package.json"), "utf8"))
+        .version ?? null
+    },
+    model: {
+      name: config.model,
+      settings,
+      uses_runtime_defaults: Object.keys(settings).length === 0
+    }
+  }
+}
 
 export const writeArdenProvenance = (path, config) => {
   if (!path) return
   writeFileSync(path, JSON.stringify(ardenProvenance(config)), { flag: "wx", mode: 0o600 })
+}
+
+export const updateArdenProvenance = (path, config) => {
+  if (!path) return
+  writeFileSync(path, JSON.stringify(ardenProvenance(config)), { mode: 0o600 })
 }

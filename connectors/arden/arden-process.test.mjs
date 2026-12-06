@@ -19,7 +19,7 @@ test("closing the Arden host kills its whole process group, including grandchild
   const root = await mkdtemp(join(tmpdir(), "overnight-process-"))
   const repo = join(root, "repo")
   const runDir = join(root, "run")
-  await mkdir(join(repo, "apps/server-ts/dist"), { recursive: true })
+  await mkdir(join(repo, "apps/server/dist"), { recursive: true })
   await mkdir(join(repo, "libs/headless/dist"), { recursive: true })
   await mkdir(runDir)
   const home = join(root, "home")
@@ -28,8 +28,8 @@ test("closing the Arden host kills its whole process group, including grandchild
   await writeFile(join(home, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: `x.${claims}.y` } }))
   const realHome = process.env.HOME
   process.env.HOME = home
-  await writeFile(join(repo, "apps/server-ts/dist/package.json"), '{"type":"module"}')
-  await writeFile(join(repo, "apps/server-ts/dist/index.js"), `
+  await writeFile(join(repo, "apps/server/dist/package.json"), '{"type":"module"}')
+  await writeFile(join(repo, "apps/server/dist/index.js"), `
     import { spawn } from "node:child_process"
     import { writeFileSync } from "node:fs"
     import { join } from "node:path"

@@ -69,7 +69,7 @@ test("a ready action is delivered at the horizon", async () => {
 async function services(t, catalog, operations = { shop: [{ name: "read" }, { name: "write" }] }) {
   const repo = await mkdtemp(join(tmpdir(), "overnight-catalog-"))
   t.after(() => rm(repo, { recursive: true, force: true }))
-  const dir = join(repo, "apps/server-ts/dist")
+  const dir = join(repo, "apps/server/dist")
   await mkdir(dir, { recursive: true })
   await writeFile(
     join(dir, "index.js"),
@@ -82,8 +82,8 @@ async function services(t, catalog, operations = { shop: [{ name: "read" }, { na
   const registrations = []
   const arden = {
     async request(method, path, body) {
-      if (method === "POST") { registrations.push(body); return {} }
-      if (method === "PATCH") {
+      if (method === "POST" && path === "/mcp/servers") { registrations.push(body); return {} }
+      if (method === "POST" && path === "/permissions/rules") {
         patches.push(body)
         return {}
       }
@@ -114,7 +114,8 @@ test("complete expected native tool names own the approval overrides", async (t)
     ]
   )
   assert.deepEqual(patches, [
-    { tool_overrides: { native_shop_READ: "ask", native_shop_WRITE: "ask" } }
+    { list: { kind: "global" }, decision: "ask", subject: { kind: "tool", tool: "native_shop_READ" } },
+    { list: { kind: "global" }, decision: "ask", subject: { kind: "tool", tool: "native_shop_WRITE" } }
   ])
 })
 
@@ -152,7 +153,7 @@ for (const operations of [{ shop: [] }, {}]) {
     const { mcp, arden, patches } = await services(t, [], operations)
     await mcp.register(arden)
     assert.equal(mcp.toolOwners.size, 0)
-    assert.deepEqual(patches, [{ tool_overrides: {} }])
+    assert.deepEqual(patches, [])
   })
 }
 
@@ -169,10 +170,10 @@ for (const [label, resolution, closed, approval, expected] of [
     const db = new DatabaseSync(path)
     try {
       db.exec(
-        "CREATE TABLE run_questions (resolution TEXT, closed_at TEXT); CREATE TABLE tool_approvals (status TEXT)"
+        "CREATE TABLE run_questions (resolution TEXT, closed_at TEXT); CREATE TABLE pending_approvals (status TEXT)"
       )
       db.prepare("INSERT INTO run_questions VALUES (?, ?)").run(resolution, closed)
-      db.prepare("INSERT INTO tool_approvals VALUES (?)").run(approval)
+      db.prepare("INSERT INTO pending_approvals VALUES (?)").run(approval)
     } finally {
       db.close()
     }
@@ -183,7 +184,7 @@ for (const [label, resolution, closed, approval, expected] of [
 test("explicit episode namespaces isolate databases without changing single-chat paths", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "overnight-chat-config-"))
   t.after(() => rm(root, { recursive: true, force: true }))
-  const dist = join(root, "repo/apps/server-ts/dist")
+  const dist = join(root, "repo/apps/server/dist")
   await mkdir(dist, { recursive: true })
   await writeFile(join(dist, "index.js"), "")
   const env = { OVERNIGHT_ARDEN_REPO: join(root, "repo"), OVERNIGHT_ARDEN_RUN_DIR: join(root, "run") }
@@ -196,6 +197,20 @@ test("explicit episode namespaces isolate databases without changing single-chat
   assert.equal(second.databasePath, join(root, "run/chats", "b".repeat(24), "arden.db"))
   assert.throws(() => trialConfig(env), /already exists/)
   assert.throws(() => trialConfig({ ...env, OVERNIGHT_CHAT_ID: "bad", OVERNIGHT_CHAT_NAMESPACE: "../escape" }), /Invalid episode/)
+
+  const seed = join(root, "seed-wiki")
+  await mkdir(join(seed, "pages"), { recursive: true })
+  await mkdir(join(seed, ".wiki-history"), { recursive: true })
+  const suiteRun = trialConfig(
+    { OVERNIGHT_AGENT_DIRECTORY: join(root, "suite-agent") },
+    ["--repo", join(root, "repo"), "--seed-wiki", seed, "--model", "openai-codex/gpt-6-luna"]
+  )
+  assert.equal(suiteRun.runDir, join(root, "suite-agent"))
+  assert.equal(suiteRun.seedWiki, seed)
+  assert.throws(
+    () => trialConfig({ OVERNIGHT_AGENT_DIRECTORY: join(root, "suite-agent-2") }, ["--repo", join(root, "repo"), "--seed-wiki", root]),
+    /pages\/ and \.wiki-history\//
+  )
 })
 
 
@@ -262,7 +277,7 @@ test("native approvals outside trial authority are denied through the native API
   await trial.pollNative()
   assert.equal(decisions.length, 1)
   assert.equal(decisions[0].toolId, "real")
-  assert.equal(decisions[0].approved, false)
+  assert.equal(decisions[0].decision.kind, "denied")
   assert.equal(mapped.length, 2)
   assert.equal(mapped[0].tool_call_id, "world")
 })

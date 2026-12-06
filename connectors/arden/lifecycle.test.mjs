@@ -8,7 +8,7 @@ import { test } from "node:test"
 const exchange = async (t, messages, endInput = true) => {
   const root = await mkdtemp(join(tmpdir(), "overnight-lifecycle-"))
   t.after(() => rm(root, { recursive: true, force: true }))
-  const dist = join(root, "repo/apps/server-ts/dist")
+  const dist = join(root, "repo/apps/server/dist")
   await mkdir(dist, { recursive: true })
   await writeFile(join(dist, "index.js"), "")
   const child = spawn(process.execPath, [join(import.meta.dirname, "host.mjs")], {
@@ -59,8 +59,8 @@ test("unsupported external reset refusal closes even while its parent keeps stdi
 test("SIGHUP shuts the host down like SIGTERM and repeated signals are idempotent", { timeout: 10_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "overnight-lifecycle-"))
   t.after(() => rm(root, { recursive: true, force: true }))
-  await mkdir(join(root, "repo/apps/server-ts/dist"), { recursive: true })
-  await writeFile(join(root, "repo/apps/server-ts/dist/index.js"), "")
+  await mkdir(join(root, "repo/apps/server/dist"), { recursive: true })
+  await writeFile(join(root, "repo/apps/server/dist/index.js"), "")
   const child = spawn(process.execPath, [join(import.meta.dirname, "host.mjs")], {
     env: { ...process.env, OVERNIGHT_PROVENANCE_PATH: "",
       OVERNIGHT_ARDEN_REPO: join(root, "repo"), OVERNIGHT_ARDEN_RUN_DIR: join(root, "run") },

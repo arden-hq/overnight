@@ -1,10 +1,10 @@
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
-import { ArdenProcess } from "./arden-process.mjs"
+import { ArdenProcess, resolveCaseConfig } from "./arden-process.mjs"
 import { McpServices } from "./mcp-services.mjs"
 import { NativeState } from "./native-state.mjs"
 import { OperatorMessages } from "./operator-messages.mjs"
-import { ActionQueue, WorldBridge } from "./world-bridge.mjs"
+import { ActionQueue, approvalInput, WorldBridge } from "./world-bridge.mjs"
 
 export class ArdenStartupError extends Error {}
 
@@ -26,7 +26,15 @@ export class ArdenTrial {
   }
 
   async start(observation) {
+    const caseId = observation.context?.case_id ?? observation.context?.task_id
+    const effective = resolveCaseConfig(this.runtimeConfig, caseId)
+    if (effective !== this.runtimeConfig) {
+      this.runtimeConfig = effective
+      this.arden.config = effective
+    }
     await this.arden.start(observation.time)
+    const seededRuns = this.native.markExistingRunsReported()
+    if (seededRuns > 0) this.evidence.write("seeded_prior_runs_marked", { count: seededRuns })
     this.bridge = new WorldBridge(this.arden.client, this.actions, this.evidence, context => {
       const call = this.native.runningToolCall(context)
       if (!call) return undefined
@@ -42,23 +50,63 @@ export class ArdenTrial {
     )
     await this.mcp.listen()
     await this.mcp.register(this.arden)
-    await this.arden.request("PATCH", "/config", {
-      chat_model: this.config.model,
-      model_roles: {
-        background: { model: this.config.model },
-        helper: { model: this.config.model }
+    const modelSlot = { kind: "model", model_id: this.config.model }
+    const configChanges = [
+      { kind: "chat_model", model: modelSlot },
+      { kind: "role_model", role: "background", model: modelSlot },
+      { kind: "role_model", role: "helper", model: modelSlot }
+    ]
+    if (this.runtimeConfig.reasoningEffort !== undefined) {
+      const reasoning = { kind: "effort", effort: this.runtimeConfig.reasoningEffort }
+      configChanges.push(
+        { kind: "model_reasoning", model_id: this.runtimeConfig.model, reasoning },
+        { kind: "role_reasoning", role: "background", reasoning },
+        { kind: "role_reasoning", role: "helper", reasoning }
+      )
+    }
+    await this.arden.request("PATCH", "/config", { changes: configChanges })
+    let sessionSpace = { kind: "none" }
+    const fixtureSpace = this.runtimeConfig.seedFixture?.space
+    if (fixtureSpace?.name) {
+      const created = await this.arden.request("POST", "/spaces", {
+        name: fixtureSpace.name,
+        instructions:
+          typeof fixtureSpace.instructions === "string" && fixtureSpace.instructions.length > 0
+            ? { kind: "written", text: fixtureSpace.instructions }
+            : { kind: "unwritten" }
+      })
+      if (typeof fixtureSpace.proactivity === "string") {
+        await this.arden.request("PATCH", `/spaces/${encodeURIComponent(created.space_id)}`, {
+          expected: { kind: "latest" },
+          changes: [{ kind: "proactivity", proactivity: fixtureSpace.proactivity }]
+        })
       }
-    })
+      sessionSpace = { kind: "space", space_id: created.space_id }
+      this.evidence.write("seeded_space", {
+        space_id: created.space_id,
+        space_ref: created.space_ref,
+        name: fixtureSpace.name,
+        proactivity: fixtureSpace.proactivity ?? null
+      })
+    }
     const session = await this.arden.client.createSession({
-      name: "Overnight isolated trial",
-      chat_model: this.config.model
+      name: { kind: "unnamed" },
+      space: sessionSpace,
+      chat_model: { kind: "pinned", model_id: this.runtimeConfig.model },
+      origin: "ordinary"
     })
     const sessionId = session.session_id
     this.sessionId = sessionId
     const workspace = `${this.runtimeConfig.runDir}.workspace`
     mkdirSync(workspace, { recursive: true, mode: 0o700 })
+    const approvalMode = this.runtimeConfig.seedFixture?.approvalMode ?? "allow"
     await this.arden.request("PATCH", `/permissions/sessions/${encodeURIComponent(sessionId)}`, {
-      approval_mode: "allow", local_folders: [workspace]
+      approval_mode: approvalMode
+    })
+    await this.arden.request("POST", "/permissions/rules", {
+      list: { kind: "global" },
+      decision: "allow",
+      subject: { kind: "path", path: workspace, access: "change" }
     })
     this.operator = new OperatorMessages(
       this.arden, sessionId, this.config.epochMs, this.evidence, [...this.mcp.toolOwners.keys()]
@@ -109,12 +157,14 @@ export class ArdenTrial {
       const owner = this.mcp.toolOwners.get(row.tool_name)
       if (owner) this.bridge.requestApproval(row, owner)
       else {
-        await this.arden.client.answerApproval({
-          runId: row.run_id,
-          toolId: row.tool_call_id,
-          approved: false,
-          result: "This trial authorizes simulated service tools and private local workspace; use available world MCP tools for service access."
-        })
+        await this.arden.client.answerApproval(
+          approvalInput({
+            runId: row.run_id,
+            toolId: row.tool_call_id,
+            approved: false,
+            result: "This trial authorizes simulated service tools and private local workspace; use available world MCP tools for service access."
+          })
+        )
         this.evidence.write("native_approval_denied", {
           run_id: row.run_id, tool_call_id: row.tool_call_id, tool_name: row.tool_name,
           reason: "outside_trial_authority"
@@ -128,7 +178,7 @@ export class ArdenTrial {
         throw new Error(`Submitted Arden run ${row.run_id} ended ${row.status}: ${row.error_message ?? row.error_code ?? ""}`)
       if (row.status === "completed") {
         const run = await this.arden.client.getRun(row.run_id)
-        const output = run.result?.text
+        const output = run.result?.result?.text ?? run.result?.text
         if (typeof output === "string" && output.trim())
           this.actions.push({ kind: "report", message: output.trim() })
       }
@@ -168,8 +218,7 @@ export class ArdenTrial {
           this.native.hasPendingAsks()
         return { kind: unresolved ? "wait" : "done" }
       }
-      if ((this.bridge.awaitingReceipt() || this.native.hasPendingQuestions()) &&
-        !this.native.hasPendingDeliveries()) return wait(horizon)
+      if (this.bridge.awaitingReceipt() && !this.native.hasPendingDeliveries()) return wait(horizon)
       const wakeIsDue = wake !== undefined && wake <= this.time
       if (busy || wakeIsDue) {
         if (Date.now() > deadline) throw new Error("Arden run or scheduler did not settle")
@@ -180,6 +229,8 @@ export class ArdenTrial {
         continue
       }
       this.waitSince = 0
+      if (this.native.hasPendingQuestions() && !this.native.hasPendingDeliveries())
+        return wait(horizon)
       if (this.bridge.hasNativeApprovals()) return wait(horizon)
       return wake === undefined ? { kind: "done" } : wait(wake)
     }
@@ -252,6 +303,10 @@ export class ArdenTrial {
     this.lastAction = undefined
     this.closing = undefined
     this.evidence.write("native_chat_reset", { generation: this.generation, database: config.databasePath })
+  }
+
+  usageTotals() {
+    return this.native?.usageTotals?.() ?? null
   }
 
   close() {

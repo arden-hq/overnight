@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 
 export const mcpSdkRoot = (repo) =>
-  join(repo, "apps/server-ts/node_modules/@modelcontextprotocol/sdk")
+  join(repo, "apps/server/node_modules/@modelcontextprotocol/sdk")
 
 export class McpServices {
   constructor(repo, operations, bridge, evidence) {
@@ -88,7 +88,7 @@ export class McpServices {
       })
     }
     const { mcpToolName } = await import(
-      pathToFileURL(join(this.repo, "apps/server-ts/dist/index.js"))
+      pathToFileURL(join(this.repo, "apps/server/dist/index.js"))
     )
     const expected = new Map()
     for (const [serviceId, operations] of Object.entries(this.operations)) {
@@ -101,7 +101,13 @@ export class McpServices {
     const owned = await this.waitForCatalog(arden, names, expected)
     this.toolOwners = expected
     const overrides = Object.fromEntries([...expected.keys()].map((name) => [name, "ask"]))
-    await arden.request("PATCH", "/config", { tool_overrides: overrides })
+    for (const name of expected.keys()) {
+      await arden.request("POST", "/permissions/rules", {
+        list: { kind: "global" },
+        decision: "ask",
+        subject: { kind: "tool", tool: name }
+      })
+    }
     this.evidence.write("catalog", {
       tools: owned.map((tool) => ({ name: tool.name, source: tool.source })),
       overrides

@@ -7,7 +7,7 @@ import { test } from "node:test"
 import { ardenProvenance, writeArdenProvenance } from "./provenance.mjs"
 
 const fakeArden = (root) => {
-  const server = join(root, "apps/server-ts")
+  const server = join(root, "apps/server")
   const headless = join(root, "libs/headless")
   const sdk = join(server, "node_modules/@modelcontextprotocol/sdk")
   mkdirSync(join(server, "dist"), { recursive: true })

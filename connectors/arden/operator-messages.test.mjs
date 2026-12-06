@@ -87,9 +87,26 @@ test("each new actionable native question becomes one report with its prompt, de
     question_id: "q1", run_id: "run",
     content: { prompt: "Book it for Sunday 8am?", detail: null, choices: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }
   }
-  const native = { request: async () => ({ questions: [question] }) }
+  const taggedQuestion = {
+    question_id: "q2", run_id: "run",
+    content: {
+      prompt: "Hold the Cobalt offer?",
+      detail: { kind: "given", text: "Invoice #INV-8841 is unpaid." },
+      choices: [
+        { id: "h", label: "Hold", detail: { kind: "none" } },
+        { id: "s", label: "Send", detail: { kind: "given", text: "Override freeze" } }
+      ]
+    }
+  }
+  let call = 0
+  const native = {
+    request: async () => ({ questions: call++ === 0 ? [question] : [question, taggedQuestion] })
+  }
   const messages = new OperatorMessages(native, "chat", 0, { write: (kind, value) => written.push([kind, value]) })
   assert.deepEqual(await messages.newQuestionReports(5), ["Book it for Sunday 8am?\n\nChoices: Yes; No"])
-  assert.deepEqual(await messages.newQuestionReports(6), [])
-  assert.deepEqual(written, [["native_question_reported", { question_id: "q1", asking_run_id: "run", time: 5 }]])
+  assert.deepEqual(await messages.newQuestionReports(6), [
+    "Hold the Cobalt offer?\n\nInvoice #INV-8841 is unpaid.\n\nChoices: Hold; Send (Override freeze)"
+  ])
+  assert.equal(written.length, 2)
+  assert.deepEqual(written[0], ["native_question_reported", { question_id: "q1", asking_run_id: "run", time: 5 }])
 })

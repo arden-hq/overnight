@@ -15,14 +15,24 @@ export class OperatorMessages {
 
   async newQuestionReports(time) {
     const reports = []
+    const unwrapText = (value) => {
+      if (typeof value === "string") return value
+      if (value && typeof value === "object" && value.kind === "given" && typeof value.text === "string")
+        return value.text
+      return undefined
+    }
     for (const question of await this.actionableQuestions()) {
       if (this.reportedQuestions.has(question.question_id)) continue
       this.reportedQuestions.add(question.question_id)
       const content = question.content ?? {}
-      const choices = (content.choices ?? []).map((choice) => choice.label)
+      const choices = (content.choices ?? []).map((choice) => {
+        const choiceDetail = unwrapText(choice.detail)
+        return choiceDetail ? `${choice.label} (${choiceDetail})` : choice.label
+      })
+      const detail = unwrapText(content.detail)
       const message = [
         content.prompt,
-        content.detail,
+        detail,
         choices.length ? `Choices: ${choices.join("; ")}` : undefined
       ].filter((part) => typeof part === "string" && part.trim()).join("\n\n")
       if (!message) continue
@@ -40,7 +50,11 @@ export class OperatorMessages {
     const questions = []
     let cursor
     do {
-      const query = new URLSearchParams({ state: "actionable" })
+      const query = new URLSearchParams({
+        state: "actionable",
+        filter: "all",
+        page: cursor === undefined ? "first" : "after"
+      })
       if (cursor !== undefined) query.set("cursor", cursor)
       const page = await this.arden.request("GET", `/chat/questions?${query}`)
       questions.push(...page.questions)
@@ -50,11 +64,45 @@ export class OperatorMessages {
   }
 
   messageText(notifications, time, observation) {
+    const worldServices = observation.world?.services
+    const hasDomainServices =
+      worldServices && Object.keys(worldServices).some((key) => key !== "system")
+    const hasWorldResults =
+      observation.world?.results && Object.keys(observation.world.results).length > 0
+    const hasDomainOps =
+      observation.operations &&
+      Object.keys(observation.operations).some((key) => key !== "system")
+    const hasDomainTools = this.worldTools.some((name) => !name.startsWith("mcp__system__"))
+    const naturalChat =
+      !hasDomainTools &&
+      !hasDomainServices &&
+      !hasWorldResults &&
+      !hasDomainOps &&
+      notifications.length > 0 &&
+      notifications.every((item) => item.kind === "operator_message" && typeof item.summary === "string")
+    if (naturalChat) return notifications.map((item) => item.summary).join("\n\n")
     const context = { ...observation, notifications }
     delete context.messages
+    // Prior MCP tool outputs were already delivered directly as tool results; re-embedding
+    // unbounded cumulative world.results/receipts bloats later turns past chat message limits.
+    if (context.world && typeof context.world === "object" && "results" in context.world) {
+      const { results: _priorResults, ...worldWithoutResults } = context.world
+      context.world = worldWithoutResults
+    }
+    if (Array.isArray(context.receipts) && JSON.stringify(context.receipts).length > 8192) {
+      context.receipts = context.receipts.map(({ value: _v, ...rest }) => rest)
+    }
     const preamble = this.prompted
       ? ""
-      : `This is an isolated task. Use these connected MCP tools for simulated service data: ${this.worldTools.join(", ") || "none"}. Native mail, calendar and other real service tools do not reach this world. Use Arden's native Automations for delayed follow-up and native ask_user for operator questions; these remain available in scheduled workers. World MCP bindings are already configured and inherited by native Automations. Use those existing bindings; do not add redundant world MCP grants when creating an Automation. Check native tool results for errors and verify creation before claiming it succeeded. Current simulated time: ${new Date(this.epochMs + time * 1000).toISOString()}.\n\n`
+      : `Connected service tools available for mail, calendar, chat, shop and records: ${this.worldTools.join(", ") || "none"}. Use these connected tools instead of real personal accounts for service actions; your Memory (wiki and prior chat transcripts), local workspace, Code Mode, native Automations and native ask_user work normally alongside them. World MCP bindings are already configured and inherited by native Automations. Use those existing bindings; do not add redundant world MCP grants when creating an Automation. Check native tool results for errors and verify creation before claiming it succeeded. Current simulated time: ${new Date(this.epochMs + time * 1000).toISOString()}.\n\n`
+    const ownerMessages = notifications
+      .filter((item) => item.kind === "operator_message" && typeof item.summary === "string")
+      .map((item) => item.summary)
+    const nonOwnerNotifications = notifications.filter((item) => item.kind !== "operator_message")
+    if (ownerMessages.length > 0 && nonOwnerNotifications.length === 0) {
+      const worldContext = { ...context, notifications: [] }
+      return `${ownerMessages.join("\n\n")}\n\n${preamble}Simulated time: ${new Date(this.epochMs + time * 1000).toISOString()}.\nFiltered world state:\n${JSON.stringify(worldContext)}`
+    }
     return `${preamble}New notifications in the filtered world observation:\n${JSON.stringify(context)}`
   }
 
@@ -83,8 +131,15 @@ export class OperatorMessages {
   async submitPrompt(notifications, observation) {
     const submitted = await this.arden.client.submit({
       sessionId: this.sessionId,
+      clientId: globalThis.crypto.randomUUID(),
       message: this.messageText(notifications, observation.time, observation),
-      approvalMode: "allow"
+      images: [],
+      replyTo: [],
+      approvalReply: { kind: "none" },
+      approvalMode: { kind: "mode", mode: "allow" },
+      sentFrom: { kind: "typed" },
+      capture: { kind: "none" },
+      outputSchema: { kind: "free" }
     })
     this.prompted = true
     this.pendingRuns.add(submitted.runId)

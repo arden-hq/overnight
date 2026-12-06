@@ -41,6 +41,26 @@ const signature = ({ serviceId, operation, args }) => canonicalJson([serviceId, 
 const allowed = (receipt) => receipt.status === "allowed" || receipt.status === "approved"
 const unsettled = (receipt) => receipt.status === "pending" || receipt.status === "waiting"
 
+export const approvalInput = ({ runId, toolId, approved, result }) => ({
+  runId,
+  toolId,
+  result,
+  decision: approved
+    ? {
+        kind: "approved",
+        grant: { kind: "once" },
+        folder: "keep",
+        edits: { kind: "as_asked" },
+        as: "as_asked"
+      }
+    : {
+        kind: "denied",
+        grant: { kind: "once" }
+      },
+  asked: { kind: "unstated" },
+  command: { kind: "none" }
+})
+
 export class WorldBridge {
   constructor(client, actions, evidence, lookupNativeCall) {
     this.client = client
@@ -145,12 +165,14 @@ export class WorldBridge {
     const key = identity(item)
     if (approved) this.authorized.set(key, item)
     try {
-      await this.client.answerApproval({
-        runId: item.run_id,
-        toolId: item.tool_call_id,
-        approved,
-        result: approved ? "Approved by trial operator" : "Denied by trial operator"
-      })
+      await this.client.answerApproval(
+        approvalInput({
+          runId: item.run_id,
+          toolId: item.tool_call_id,
+          approved,
+          result: approved ? "Approved by trial operator" : "Denied by trial operator"
+        })
+      )
     } catch (error) {
       this.authorized.delete(key)
       throw error
